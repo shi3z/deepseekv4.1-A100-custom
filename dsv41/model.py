@@ -2469,8 +2469,13 @@ class Transformer:
         engram_mask = None if image_mask is None else ~image_mask
         hashes = self.engram_hash(input_ids, start_pos, token_mask=engram_mask) if self.engram_hash is not None else None
         h = F.embedding(input_ids, self.embed)
-        if images is not None and start_pos == 0 and getattr(self, "vision_tower", None) is not None:
-            self.vision_tower.merge_image_embeddings(images, h)
+        if images is not None and getattr(self, "vision_tower", None) is not None:
+            # offset=start_pos, not "only at 0": merge_image_embeddings writes just the part of each image
+            # span that falls inside [start_pos, start_pos + S) and caches the ViT features on the image, so a
+            # prompt with an image can be prefilled in uniform segments instead of one forward that has to run
+            # from 0 to past the last image token.  That forward was the one thing that blocked every other slot
+            # (1,199 s of a 1,308 s prefill on 2026-11-09, with no interleave point inside it).
+            self.vision_tower.merge_image_embeddings(images, h, offset=start_pos)
         h = h.unsqueeze(2).repeat(1, 1, self.hc, 1)
         pre_mix = h.new_zeros(h.size(0), h.size(1), self.hc, dtype=torch.float32)
         pre_mix[:, :, 0] = 1.0
@@ -2694,8 +2699,9 @@ class Transformer:
                     if k == 0:
                         chunk_ids = input_ids[:, c0:c1].to(dev_k, non_blocking=True)
                         h = F.embedding(chunk_ids, self.embed)
-                        if images is not None and start_pos == 0 and getattr(self, "vision_tower", None) is not None:
-                            self.vision_tower.merge_image_embeddings(images, h, offset=c0)  # every chunk: images may start past chunk 0
+                        if images is not None and getattr(self, "vision_tower", None) is not None:
+                            # absolute prompt position, so a segmented prefill that starts past 0 still merges
+                            self.vision_tower.merge_image_embeddings(images, h, offset=start_pos + c0)
                         h = h.unsqueeze(2).repeat(1, 1, self.hc, 1)
                         pre_mix = h.new_zeros(h.size(0), h.size(1), self.hc, dtype=torch.float32)
                         pre_mix[:, :, 0] = 1.0

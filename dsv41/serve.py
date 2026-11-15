@@ -360,6 +360,24 @@ class Handler(BaseHTTPRequestHandler):
             print(f"[http] response write error: {e}", flush=True)
 
     def do_GET(self):
+        if self.path.startswith("/api/ep-trace"):
+            # Per-layer device timestamps of the last token (DSV41_EP_TRACE=1).  The point of the measurement:
+            # one layer takes about 840 us but the expert weights it reads are 106 MB, which is 14 us spread over
+            # four cards and 55 us on one.  Whatever the rest is -- multicast, waiting for partials, the gate --
+            # decides whether sharding the experts across GPUs is worth its synchronisation.
+            try:
+                from .ep import trace_report
+                rt = getattr(ENGINE, "rt", None)
+                if rt is None or getattr(rt, "trace", None) is None:
+                    return self._json(200, {"trace": "not enabled (set DSV41_EP_TRACE=1 and restart)"})
+                return self._json(200, {"trace": trace_report(rt)})
+            except Exception as exc:
+                return self._json(200, {"error": str(exc)[:300]})
+        if self.path.startswith("/api/route-stats"):
+            import urllib.parse as _up
+            q = _up.parse_qs(_up.urlparse(self.path).query)
+            return self._json(200, self._route_stats(reset=q.get("reset", ["0"])[0] == "1",
+                                                     off=q.get("off", ["0"])[0] == "1"))
         if self.path == "/v1/models":
             cur_model = ENGINE.model_name if ENGINE else "deepseek-v4.1-flash-abliterated"
             data = [{"id": cur_model, "object": "model", "owned_by": "local"}]
@@ -766,6 +784,31 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(eng, "last_policy_decision", None) is not None:
             out["prefill_policy"] = eng.last_policy_decision.to_dict()
         self._json(200, out, t0=t0, is_stream=False, ka=ka)
+
+    def _route_stats(self, reset: bool = False, off: bool = False):
+        """Per-layer expert hit counts collected during prefill and decode (dsv41/model.py ROUTE_STATS).
+
+        Expert removal is only safe if the experts a language needs are the ones the counts name.  Measured on
+        2026-11-14 with matched Japanese/English prompts, held-out evaluation and matched chooser sizes: keeping
+        the top 256 of 384 holds 90.5 % of Japanese routing mass when the set is chosen from Japanese and 77.0 %
+        when it is chosen from English, and 96.6 / 87.6 % the other way round.  Japanese leaves only 1.5 % of the
+        experts unused against English's 26 %, so a hot set derived from this server's traffic -- mostly English
+        code -- is the wrong set for Japanese.  Mix Japanese into the calibration before dropping anything.
+
+        Reading this endpoint TURNS COLLECTION ON, and collection costs an `indices.cpu()` sync per MoE layer per
+        forward, so pass ?off=1 when done.  ?reset=1 zeroes the counters and keeps collecting.
+        """
+        import dsv41.model as M
+        if off:
+            M.ROUTE_STATS = None
+            return {"collecting": False, "layers": 0}
+        if M.ROUTE_STATS is None:
+            M.ROUTE_STATS = {}
+            return {"collecting": True, "layers": 0}
+        out = {str(k): v.tolist() for k, v in sorted(M.ROUTE_STATS.items())}
+        if reset:
+            M.ROUTE_STATS = {}
+        return {"collecting": True, "layers": len(out), "counts": out}
 
     def _context_length_error(self, n_prompt: int, t0: float | None = None):
         """OpenAI-style context_length_exceeded (LiteLLM maps it to ContextWindowExceededError, so Claude Code

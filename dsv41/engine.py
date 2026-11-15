@@ -678,40 +678,42 @@ class Engine:
         seg = int(os.environ.get("DSV41_PREFILL_SEGMENT_TOKENS", "8192"))
         n = len(token_ids)
         images = getattr(self, "_cur_images", None)
+        # Images used to force one giant first forward: model.forward merged them only at start_pos 0, so this
+        # had to run from 0 to past the LAST image token before segmenting could start.  A conversation whose
+        # newest screenshot sat deep in the history made that one call enormous and it was the one thing that
+        # blocked every other slot -- 1,199 s of a 1,308 s prefill on 2026-11-09, with no interleave point
+        # inside it, while the 8,192-token segments after it hooked every 13-15 s.  Both merge sites now take
+        # the absolute prompt position (model.py:2478 and 2704) and write only the part of each image span that
+        # falls inside the segment, caching the ViT features on the image, so an image prompt segments exactly
+        # like a text one and every segment gets an interleave point.  Passing images and the token-type slice
+        # to every segment is what makes that correct: a segment that contains no image token merges nothing.
+        tt_all = getattr(self, "_cur_token_types", None)
+        if not (torch.is_tensor(tt_all) and tt_all.dim() == 2 and tt_all.shape[1] >= n):
+            tt_all = None
         t0 = time.perf_counter()
         logits = None
-        first = 0
-        if images is not None and start_pos == 0:
-            # image request from zero: the first forward carries the images (the vision tower runs at start_pos 0
-            # only) and ends after the last image token, rounded up to a segment; the rest is text-only
-            # continuation like any other segment (the same forwards image-aware prefix reuse makes).  Before
-            # 2026-10-30 the whole prompt was one forward: no segments, so no interleaved admission or decode for
-            # the other slots during a 220K-token cold prefill with one screenshot.
-            tt = getattr(self, "_cur_token_types", None)
-            cut = int(self._images_min_base(getattr(self, "_cur_img_sig", ()) or ()))
-            if seg > 0 and 0 < cut < n:
-                cut = min(n, -(-cut // seg) * seg)
-            else:
-                cut = n
-            tt = tt[:, :cut] if (torch.is_tensor(tt) and tt.dim() == 2) else tt
+
+        def _segment_forward(a: int, b: int):
+            # images and token_types go only to a segment that actually holds an image token.  Handing them to
+            # every segment would be correct for the merge (merge_image_embeddings skips images outside the
+            # window) but it would also switch CED off for the whole prompt, because model.py gates CED on
+            # `images is None` to keep image prefill exact (results/image_crosstalk_report.md: CED makes an
+            # image near the end of a prompt unreadable, and exact prefill costs about 1.7x on 2-4K prompts).
+            # Gating per segment keeps the text parts of a long image conversation on CED, as before.
+            tt = tt_all[:, a:b] if tt_all is not None else None
+            has_image = bool(tt is not None and bool((tt >= 0).any()))
+            self._seg_had_image = has_image      # for the log line: which segment carried the image
             dev0 = self.model.blocks[0].device
-            logits = self.model.forward(torch.tensor([list(token_ids[:cut])], dtype=torch.long, device=dev0), 0,
-                                        images=images, token_types=tt)
-            if cut >= n:
-                return logits
-            first = cut
-            hook = getattr(self, "_prefill_interleave", None)
-            if hook is not None:
-                try:
-                    hook(cut)
-                except Exception as exc:
-                    print(f"[prefill-segments] interleaved decode step failed: {exc}", flush=True)
-            print(f"[prefill-segments] {cut:,}/{n:,} from 0 with images ({time.perf_counter() - t0:.0f}s)", flush=True)
-        elif seg <= 0 or n <= seg:
-            return self.model.forward(torch.tensor([list(token_ids)], dtype=torch.long), start_pos)
-        for a in range(first, n, seg):
+            return self.model.forward(torch.tensor([list(token_ids[a:b])], dtype=torch.long, device=dev0),
+                                      start_pos + a,
+                                      images=images if has_image else None,
+                                      token_types=tt if has_image else None)
+
+        if seg <= 0 or n <= seg:
+            return _segment_forward(0, n)
+        for a in range(0, n, seg):
             b = min(a + seg, n)
-            logits = self.model.forward(torch.tensor([list(token_ids[a:b])], dtype=torch.long), start_pos + a)
+            logits = _segment_forward(a, b)
             if b < n:
                 try:
                     if torch.is_tensor(logits) and logits.is_cuda:
@@ -725,7 +727,9 @@ class Engine:
                     except Exception as exc:
                         print(f"[prefill-segments] interleaved decode step failed: {exc}", flush=True)
                         traceback.print_exc()
-                print(f"[prefill-segments] {b:,}/{n:,} from {start_pos:,} ({time.perf_counter() - t0:.0f}s)", flush=True)
+                print(f"[prefill-segments] {b:,}/{n:,} from {start_pos:,}"
+                      f"{' with images' if getattr(self, '_seg_had_image', False) else ''} "
+                      f"({time.perf_counter() - t0:.0f}s)", flush=True)
         return logits
 
     def _timed_prefill_forward(
@@ -3154,8 +3158,14 @@ class Engine:
 
     @staticmethod
     def _images_min_base(img_sig) -> int:
-        """First position after the last image token: a reused prefix must reach it, because continuation forwards
-        (start_pos > 0) do not embed images (model._forward_sequential applies the vision tower at start_pos 0 only)."""
+        """First position after the last image token; a reused prefix has to reach it.
+
+        The reason it had to was that continuation forwards did not embed images: the vision tower ran at
+        start_pos 0 only.  That is no longer true (model.py merges at the absolute prompt position now, and
+        dsv41/test_image_offset.py checks that merging in segments equals merging in one call), so this bound
+        could be relaxed to let an image conversation reuse a prefix that stops short of its newest image.
+        It is kept as it is because relaxing it is a separate change to prefix reuse with its own failure mode
+        (a snapshot taken mid-image), and erring this way only costs reuse, never correctness."""
         return max((int(e) for _s, e, _h in img_sig), default=0)
 
     def _find_best_gpu_slot(self, prompt_ids: list[int], img_sig=()) -> tuple[int, int]:
@@ -3306,6 +3316,15 @@ class Engine:
         if old_collect is not None and use_mtp_tail:
             model.collect_main_hidden = tuple(self.ds.targets)
 
+        # Give the other slots the engine back once per DSV41_PREFILL_SEGMENT_TOKENS of suffix: the same hook the
+        # segmented cold prefill (_forward_prefill_segments) and the host block replay (_replay_prefix_tail) use.
+        # This loop had none, and it is the busiest prefill path there is (1,880 reuse_gpu_slot decisions against
+        # 1,462 full_prefill and 121 block replays over one 4-day run), so a long continuation held the whole
+        # engine: on 2026-11-09 a 152,912-token continuation ran 717 s and a 14-token request that arrived during
+        # it waited 503.9 s to get one token back.  Replay mode is OFF while the hook runs, exactly as in
+        # _replay_prefix_tail, because the hook decodes rows 1.. with the ordinary kernels and may prefill an
+        # admitted request through slot 0 (it saves and restores slot 0 around that itself).
+        interleave_every = max(1, int(os.environ.get("DSV41_PREFILL_SEGMENT_TOKENS", "8192")))
         self._set_prefix_replay_mode(True)
         pos = start_pos
         logits = None
@@ -3319,9 +3338,19 @@ class Engine:
                 logits = model.forward(input_tensor, pos)
                 if use_mtp_tail and hasattr(model, "main_hidden") and model.main_hidden is not None:
                     self._write_prefix_draft_hidden(model.main_hidden, end_pos)
-                cont_tokens += (end_pos - pos)
+                n = end_pos - pos
+                cont_tokens += n
                 cont_blocks += 1
                 pos = end_pos
+                hook = getattr(self, "_prefill_interleave", None)
+                if hook is not None and cont_tokens % interleave_every < n and pos < total:
+                    self._set_prefix_replay_mode(False)
+                    try:
+                        hook(pos)
+                    except Exception as exc:
+                        print(f"[gpu-slot-cache] interleaved decode step failed: {exc}", flush=True)
+                    finally:
+                        self._set_prefix_replay_mode(True)
         finally:
             self._set_prefix_replay_mode(False)
             self._last_continuation_stats = {
@@ -5107,7 +5136,14 @@ class Engine:
         # 343K prompts in flight, each a 25-minute cold prefill) must not prefill the same prompt in several slots at
         # once.  A waiting request whose prompt equals an active one's waits; when the first finishes, the retry hits
         # the prefix cache (LCP-HIT, seconds) instead of recomputing.
+        #
+        # Only for prompts big enough for that to be worth it.  2026-11-13: a client sent a stream of identical
+        # 9-token requests and they ran strictly one at a time with three decode slots sitting idle, because every
+        # one of them hashes to the key of the one already running.  A short prompt costs milliseconds to redo, so
+        # waiting for the cache saves nothing and serialises the client for no reason.  DSV41_DEDUP_MIN_TOKENS is
+        # where coalescing starts; the 343K incident is still covered many times over.
         _pkey = self._prompt_key
+        _dedup_min = int(os.environ.get("DSV41_DEDUP_MIN_TOKENS", "4096"))
         busy = {_pkey(r.prompt_ids) for r in self._active_slots.values()}
         for i, req in enumerate(self._batch_waiting):
             need = len(req.prompt_ids) + 1
@@ -5115,7 +5151,7 @@ class Engine:
             if not fitting:
                 continue
             k = _pkey(req.prompt_ids)
-            if k in busy:
+            if k in busy and len(req.prompt_ids) >= _dedup_min:
                 continue
             # Smart slot assignment: if a GPU slot retains the best prefix and is currently free, reuse it!
             best_gpu_slot, best_gpu_lcp = self._find_best_gpu_slot(req.prompt_ids, self._image_signature(req.images))
@@ -5310,11 +5346,14 @@ class Engine:
                 self._batch_waiting.append(self._batch_queue.get_nowait())
             except queue.Empty:
                 break
+        _dedup_min = int(os.environ.get("DSV41_DEDUP_MIN_TOKENS", "4096"))
         busy = {self._prompt_key(r.prompt_ids) for r in self._active_slots.values()}
         for i, req in enumerate(self._batch_waiting):
             need = len(req.prompt_ids) + 1
             fitting = [s for s in self._free_decode_slots if self.slot_cap_tokens(s) >= need]
-            if not fitting or self._prompt_key(req.prompt_ids) in busy:
+            if not fitting:
+                continue
+            if self._prompt_key(req.prompt_ids) in busy and len(req.prompt_ids) >= _dedup_min:
                 continue
             try:
                 obs, _entry, best_gpu_slot, best_gpu_lcp, _lcp = self._collect_prefill_observation(
@@ -5446,6 +5485,43 @@ class Engine:
                     st = self.slot_states.get(s_id, {})
                     st["status"] = "idle"
                     self.slot_states[s_id] = st
+                return
+        elif self.rt_b1 is not None and 1 < n_active <= int(os.environ.get("DSV41_B1_LOOP_MAX", "4")):
+            # Several slots, one at a time, through the dedicated B=1 graph.
+            #
+            # The batched graph is captured at B and every step pays for all B rows, so 2 active of 4 does twice
+            # the work it needs (see the padding below).  Batching normally earns that back by reusing the
+            # weights across the rows -- but a MoE decode routes each row to its own experts, so there is nothing
+            # to reuse.  Measured here over 4,000 decode steps: one active slot runs at 59.2 tok/s and two at 6.0
+            # each, an aggregate of 17.7 against 59.2 for one.  Concurrency was making the server slower in
+            # total, not faster.  Stepping the B=1 graph once per slot costs n_active B=1 steps instead of one
+            # B-row step, so the aggregate stays near the single-slot figure and each slot gets about 59/n.
+            # rt_b1.step returns the runtime's own logits buffer, which the next call overwrites, so each row is
+            # cloned before the next step runs.  DSV41_B1_LOOP_MAX=0 goes back to the batched graph.
+            try:
+                parts = []
+                for s_id in active_ids:
+                    req = self._active_slots[s_id]
+                    out = self.rt_b1.step([req.next_token], [req.pos], seq=[s_id], pmax=[req.pos])
+                    parts.append((out if out.dim() == 2 else out.unsqueeze(0))[:1].clone())
+                logits = torch.cat(parts, 0)
+            except Exception as exc:
+                print(f"[batched-engine] b1-loop decode step error: {exc}", flush=True)
+                traceback.print_exc()
+                for s_id in list(active_ids):
+                    req = self._active_slots[s_id]
+                    req.error = exc
+                    req.token_queue.put(None)
+                    req.done_event.set()
+                    self._free_decode_slots.append(s_id)
+                    with getattr(self, "_slot_tokens_lock", threading.Lock()):
+                        if s_id in self._slot_tokens:
+                            del self._slot_tokens[s_id]
+                    with self._slot_lock:
+                        st = self.slot_states.get(s_id, {})
+                        st["status"] = "idle"
+                        self.slot_states[s_id] = st
+                self._active_slots.clear()
                 return
         else:
             toks, poss, seqs, pmaxs = [], [], [], []
