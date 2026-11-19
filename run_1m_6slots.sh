@@ -12,6 +12,28 @@
 # Timing to expect: a 1M cold prefill is ~35-40 min with the CED tail (256K measured at 451 s), and decode at 1M
 # runs at 5-6 tok/s because every token reads the whole compressed cache (421K measured at 12.5 tok/s).  Long
 # sessions are only practical through the prefix cache, which restored 419K in 12.8 s.
+#
+# WHAT THIS PROFILE COSTS IN CONCURRENCY (measured 2026-11-09, 4 days 20 h into this run).  The 1M scratchpad is
+# 16 of the 20 cache rows, so of the four decode slots exactly ONE is above the 64K unit (row 19, 512K; rows
+# 16-18 are 64K).  Two agent sessions were live, at 218,384 and 409,470 prompt tokens, and both can only run in
+# that one slot:
+#   the session holding it        gpu_slot_hit_lcp_409150, suffix 334, prefill 2.5 s
+#   the session that lost it      gpu_slot_hit_lcp_65482 -- a stale 65K prefix left in a 64K slot from when its
+#                                 context was still small -- so 152,912 tokens recomputed, 717 s EVERY TURN
+# End to end that is 1,700-2,400 s per request against 12 s of actual decode, and a client with the default
+# 600 s timeout (Claude Code's API_TIMEOUT_MS) never sees an answer.  The blocking is head-of-line, not
+# proportional to the request: a 14-token prompt sent during that contention took 503.9 s to return one
+# token.  litellm's own timeout is 3600 s with
+# num_retries 0, so nothing retries; raise API_TIMEOUT_MS on the client to match, and keep one 200K+ session at a
+# time, until the three defects below are fixed (all three need a restart):
+#   1. capacity   one decode slot above 64K.  "512k,64k,64k,512k,512k,512k" at --max-seq-len 524288 gives three
+#      512K decode slots in 34 cache rows against this profile's 35, i.e. no extra GPU memory, at the cost of 1M.
+#      With a 1M scratchpad a second big decode slot does not fit: flat_units = rows[-1] + max(k) and max(k) = 16.
+#   2. policy     prefill_policy.decide_policy takes a GPU slot hit whenever the suffix is <= 75 % of the prompt.
+#      152,912/218,384 is 70 %, so a 30 % hit wins over the host snapshot, which restored 419K in 12.8 s.
+#   3. store      the batched GPU-slot path never writes a host snapshot (only the single-request path at
+#      engine.py:4139 does), so a session that is always a GPU-slot hit has no host entry to fall back to: no
+#      STORE or EVICT for a base near 216K appears anywhere in the log.
 set -eo pipefail
 
 cd /mnt/ssdraid/git/deepseekv4.1
@@ -39,16 +61,34 @@ export DSV41_EP_CAND_TOKENS=1048576
 # for 2.38 GiB on a GPU where another tenant's ASR server had taken 2.27 GiB, failed, and left the partly grown
 # tables allocated: every request after that died with "1.31 MiB is free" until a restart.  Reserved up front, the
 # transient peak never happens and no co-tenant can take the space first.
-export DSV41_CACHE_INIT_TOKENS=1048576   # ignored under DSV41_SLOT_CAPS (those tables are allocated at full size)
+export DSV41_CACHE_INIT_TOKENS=131072   # ignored under DSV41_SLOT_CAPS (those tables are allocated at full size)
 export DSV41_EP_PREALLOC_TOKENS=32768
 export DSV41_EXACT_CACHE_GROW=1
 
-# 4 decode slots of mixed capacity (max_seqs 5: slot 0 scratchpad + slots 1..4 decode); the 512K slot is last so
-# the flat cache buffer wastes the least (see the header).  max_seqs stays at 5, the value this machine is known to
-# fit: at 6 the graph-capture buffers grow with the batch dimension and capture died on GPU 0 wanting 2.50 GiB with
-# 1.40 GiB free (2026-11-04), even with the graph shapes clamped to 512K.
-export DSV41_MAX_SEQS=5
-export DSV41_SLOT_CAPS="1m,64k,64k,64k,512k"
+# 4 decode slots of 64K behind a 128K prefill scratchpad.  This replaced "1m,64k,64k,64k,512k" on 2026-11-18
+# because that layout cost 5.4x on EVERY decode step, however short the request
+# (results/spec_and_slot_layout.md, one request at a time, server-side tok/s with prefill excluded):
+#
+#   DSV41_SLOT_CAPS unset, --max-seq-len 32768         max_seqs  1    58 tok/s
+#   DSV41_SLOT_CAPS unset, --max-seq-len 1048576       max_seqs  1    54-55 tok/s
+#   DSV41_SLOT_CAPS="64k,64k,64k,64k"                  max_seqs  4    58.9 tok/s
+#   DSV41_SLOT_CAPS="1m,64k,64k,64k,512k"              max_seqs 20    10-11 tok/s
+#
+# So the context length is nearly free (1M against 32K is 6%) and what costs is max_seqs, the number of flat
+# cache rows the layout reserves: 20 with the 1M and 512K slots, 4 without them.  The clients compact at 48K
+# (~/bin/dsv41-litellm.yaml advertises 48K/16K on the agent entries), so the 1M slot was paid for on every
+# token and used by nothing.
+#
+# slots.parse_slot_caps requires slot 0 (the scratchpad) to be the largest capacity, so a 128K entry has to be
+# listed first as well; slot 0 is what bounds the longest prompt the server can prefill, and it is not a decode
+# slot.  "64k x4 + 128k" decode slots therefore spell out as six capacities: unit=64K, k=(2,1,1,1,1,2),
+# rows=(0,2,3,4,5,6), max_seqs=7 and flat_units=8, against 20 and 35 before.  Four conversations get 64K each
+# for prompt plus output, which is what 48K compaction and 16K of output need, and the fifth gets 128K for a
+# long one -- the role the 512K slot used to play, at a fraction of the cost.
+# Both DSV41_MAX_SEQS and --max-seqs below are overridden when DSV41_SLOT_CAPS is set: engine.py takes
+# max_seqs from the layout (n_units).  They are left as they are so the diff stays the layout alone.
+export DSV41_MAX_SEQS=7
+export DSV41_SLOT_CAPS="128k,64k,64k,64k,64k,128k"
 # consumer-local compressed-cache placement (2026-10-28): each owner's KV/index cache only on the GPUs that read it
 # (3.1 GiB/GPU at 512K x 5 rows instead of 7.8 with full mirrors) -- see load.consumer_cache_devices
 export DSV41_CACHE_PLACEMENT=local
@@ -90,9 +130,13 @@ export DSV41_PREFIX_CACHE_DIR=/dev/shm/dsv41-prefix-cache
 # 2026-10-30: 64 entries (16 were all 7 MB entries of 700-token background requests, 0.14 GiB of the 32 GB budget,
 # and every 150K+ snapshot had been evicted); prompts under MIN_STORE tokens are not stored; entries of
 # PROTECT tokens or more are evicted last (engine._store_prefix_cache_entry, _prefix_tmpfs eviction)
-export DSV41_PREFIX_CACHE_ENTRIES=64
+# 2026-11-09: 64 -> 256 entries.  With the client compacting at 48K a base snapshot is ~150 MiB, so 64 entries
+# used 10 of the 32 GB budget and the entry count bound first: the 409K session stored a fresh ~1.26 GiB base
+# every turn and pushed every other session's base out (EVICT at base=158K..301K), leaving a 218K session with no
+# host entry at all.  The GB caps stay as they are, so this cannot grow past 32 GB per tier (host has 1.3 TB free).
+export DSV41_PREFIX_CACHE_ENTRIES=256
 export DSV41_PREFIX_CACHE_GB=32
-export DSV41_PREFIX_TMPFS_ENTRIES=64
+export DSV41_PREFIX_TMPFS_ENTRIES=256
 export DSV41_PREFIX_TMPFS_GB=32
 export DSV41_PREFIX_MIN_STORE_TOKENS=4096
 export DSV41_PREFIX_PROTECT_TOKENS=65536
@@ -101,12 +145,52 @@ export DSV41_PREFIX_BLOCK_SIZE=512
 export DSV41_PREFIX_BLOCK_MIN=16
 export DSV41_PREFIX_ANCHOR_STRIDE=1024
 export DSV41_PREFIX_ANCHOR_MAX=2
+# Identical prompts are coalesced into one slot only from this size up.  Below it, a redo is cheaper than
+# the wait: a stream of identical 9-token requests ran one at a time with three slots idle (2026-11-13).
+export DSV41_DEDUP_MIN_TOKENS=4096
+# Expert weight reuse needs tokens per step, and the only lever that does not need more clients is MTP:
+# max_batch = max_decode_slots * (1 + mtp), so --mtp 4 turns 4 rows into 20.  With 384 experts, top-6 and
+# 4 shards, a GPU sees B*6/4 pairs over 96 experts, so the share of weight reads saved goes 2.6 % at B=4
+# to about 14 % at B=20.  The checkpoint carries the MTP weights (2,401 mtp.0.* tensors).
+# DSV41_FP4_M1 puts one-token groups on cuda/fp4_gemv_m1.cu.  results/dense_m1_report.md left it off
+# because at S=1 only 1-2 of 6 groups are local to a GPU and block count, not layout, is the limit -- a
+# finding measured at batch 1, which is the case MTP changes.
+# 2026-11-13: --mtp 4 made max_batch 20 and the server died in CUDA-graph capture -- the decode indexer
+# builds [B, 1, max_c + 1] and at a 1M context that is 642 MiB more than GPU 3 had (334 MiB free).  MTP
+# and a 1M window do not fit together on this machine; it would need a shorter max-seq-len or fewer slots.
+# DSV41_FP4_M1=1 was tried on 2026-11-13 and reverted the same hour: single-stream decode fell from 29.8 to
+# 2.4 tok/s AND the output was wrong ("sixt-one" for "sixty-one"), so the dedicated one-token GEMV does
+# not just fail to help here, it computes the wrong thing.  results/dense_m1_report.md left it off for a
+# reason stated as block count; whatever the reason, off is correct.
+export DSV41_FP4_M1=0
+# DSV41_B1_LOOP_MAX=0 disables the B=1 loop added on 2026-11-11.  It was meant to avoid the batched
+# graph's padding to max_batch, and on its own numbers it worked (2 slots 6.0 -> 14.3 tok/s each).  But on
+# 2026-11-13, with four slots live, the decoded text came out corrupted ("sixt-one" for "sixty-one")
+# while a single slot stayed correct: stepping the dedicated B=1 runtime once per slot mixes state between
+# them somewhere beyond the logits buffer that is already cloned.  Correctness first; the padding waste
+# comes back with it.
+export DSV41_B1_LOOP_MAX=0
+# DSV41_EP_TRACE=1 collects per-layer device timestamps, read back from /api/ep-trace.  It is a
+# measurement, not a setting: it stamps every layer on every step, so it stays off in production and is
+# turned on only for a run that is going to read /api/ep-trace afterwards.  What the 2026-11-14 trace
+# found, so nobody has to take it again to answer the same question: of 2109 us a layer, attention plus
+# the hidden-compression path is 1773 us (84%), the local expert GEMMs are 172 us, waiting for peer
+# partials 73 us and the activation multicast 29 us.  Expert-parallel communication is therefore not the
+# bottleneck, and neither is expert arithmetic - fewer bits per expert weight, or giving up expert
+# sharding, both target the small term.  Attention is where the time is.
+export DSV41_EP_TRACE=0
 
+# Load from /mnt/ssd, never /mnt/raid6.  The RAID6 array is SMR and the loader is disk-bound on it: reading this
+# checkpoint from there ran at 55-78 MiB/s, about 120 s per layer, so a restart took an hour against about 80 s
+# from the SSD page cache.  Prefetching the shards in parallel makes it worse, not better (55 -> 40 MiB/s).
+# /mnt/raid6/models/DeepSeek-V4.1-Flash-1017-abliterated holds the same 48 shards and the same 475.3 GiB as the
+# default below; it is a copy, not the production model, and nothing should be served from it.
 DEFAULT_CKPT="/mnt/ssd/models/DeepSeek-V4.1-Flash-Abliterated"
 if [ ! -d "$DEFAULT_CKPT" ]; then
     DEFAULT_CKPT="/mnt/ssd/models/DeepSeek-V4.1-Flash-1017"
 fi
 CKPT="${DSV41_CKPT:-$DEFAULT_CKPT}"
+echo "[launcher] ckpt=$CKPT (DSV41_CKPT ${DSV41_CKPT:+set}${DSV41_CKPT:-unset, using the default})" >&2
 
 # Expert placement, rebalanced 2026-11-04 from the /api/memory breakdown.  --ep-shards maps positionally to
 # --devices, so this is cuda:2=92, cuda:3=100, cuda:0=97, cuda:1=95.  Before (92,95,99,98) the free VRAM was
@@ -119,7 +203,7 @@ exec /home/shi3z/.local/bin/python -u -m dsv41.serve \
     --devices 2,3,0,1 \
     --ep \
     --ep-shards 92,100,97,95 \
-    --max-seq-len 1048576 \
+    --max-seq-len 131072 \
     --max-seqs 5 \
     --host 0.0.0.0 \
     --port 8000 \
