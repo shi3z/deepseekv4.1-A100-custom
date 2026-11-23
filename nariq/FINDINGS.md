@@ -247,7 +247,7 @@ Where that leaves the comparison:
 | published NariQ 3.0bpw | 3.010 | 6.3523 +- 0.0835 | 0.1089 | 86.2% |
 | **ours: uniform 3-bit blocks, 2-bit embedding, 16-band head** | **2.943** | **6.3774 +- 0.0863** | 0.0839 | 87.7% |
 | ours + diagonal-Hessian weighting (run B) | 2.969 | 6.4977 +- 0.0867 | 0.0880 | 92.3% |
-| ours + weighting + allocation (run C) | 2.985 | 6.5253 +- 0.0854 | - | - |
+| ours + weighting + allocation (run C) | 3.016 | 6.5253 +- 0.0854 | 0.2191 | 86.2% |
 
 0.025 perplexity behind the reference at 0.067 fewer bits per weight, with a uniform bitrate over the
 blocks.  The reference's remaining advantage is its per-module allocation, and ours made things worse

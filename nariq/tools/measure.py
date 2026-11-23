@@ -31,14 +31,15 @@ PROMPT = ("Trellis-coded quantization replaces a scalar codebook with a path thr
           "trellis, so the codes of neighbouring weights are not independent. ")
 
 
-def run(cmd: list[str], log: Path | None = None, env: dict | None = None) -> str:
+def run(cmd: list[str], log: Path | None = None, env: dict | None = None,
+        allow_fail: bool = False) -> str:
     print("+ " + " ".join(str(c) for c in cmd), flush=True)
     proc = subprocess.run([str(c) for c in cmd], capture_output=True, text=True,
                           env={**os.environ, **(env or {})})
     out = proc.stdout + proc.stderr
     if log:
         log.write_text(out)
-    if proc.returncode:
+    if proc.returncode and not allow_fail:
         print(out[-4000:])
         raise SystemExit(f"{cmd[0]} failed with {proc.returncode}")
     return out
@@ -87,8 +88,12 @@ def kl(reference: Path, candidate: Path, work: Path, prompt: str, ngl: int, ubat
                 ubatch, predict, threads)
     b = capture(candidate, work / "candidate", prompt, ngl, ubatch, predict, threads, force=a)
     out = work / "compare.json"
+    # compare_logits exits nonzero when its own gate fails, and for a cross-model comparison that
+    # gate is meaningless: greedy_ids_equal is false by construction once the models differ.
     run([sys.executable, FORK / "nariq" / "compare_logits.py", a, b, "--max-kl", max_kl,
-         "--min-top1", min_top1, "--output", out])
+         "--min-top1", min_top1, "--output", out], allow_fail=True)
+    if not out.exists():
+        raise SystemExit("compare_logits wrote no report")
     report = json.loads(out.read_text())
     report.pop("per_row_kl", None)
     print(json.dumps(report, indent=2))
