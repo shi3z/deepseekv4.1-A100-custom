@@ -34,6 +34,10 @@ so the grid is integral (its INT8 CUDA path multiplies it directly) with std
 maps differ by up to 0.1 unit-variance units, so a Viterbi scored with mul1 would not be scored with NariQ's
 codebook.  `nariq.format.codebook()` is verified against `ggml_trellis_decode_rows` for all of TRL1..TRL6.
 
+The fork's own `nariq/NOTICE` confirms the lineage after the fact: it credits exllamav3 for "its trellis
+code packing and in-tile order, its tensor-core order within a tile, and its MUL1 multiplier for the
+INT8 grid" -- the multiplier, not the codebook, which is exactly where the two differ.
+
 ## 3. Side transforms and scales
 
 `W = P_out diag(post) T_rows^T W_hat T_cols diag(pre) P_in`, `W_hat = grid * s16`, with `s16` one f16 scale
