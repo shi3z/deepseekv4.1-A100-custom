@@ -35,6 +35,7 @@ QWEN35_LINEARS = ("linear_attn.in_proj_a", "linear_attn.in_proj_b", "linear_attn
                   "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
 PREFIXES = ("model.language_model.", "language_model.model.", "language_model.", "model.")
 EMBED_KEY = "embed_tokens"
+HEAD_KEY = "lm_head"        # an unbanded coded output head; the published file uses 16 frequency bands
 
 
 @dataclass
@@ -53,7 +54,7 @@ class Plan:
 
 
 def plan_for(config: dict, bits: int = 3, embed_bits: int | None = None, layers: int | None = None,
-             blocks: str = "default") -> Plan:
+             blocks: str = "default", head_bits: int | None = None) -> Plan:
     """A uniform-bitrate plan for a Qwen3.5 dense text config.
 
     `embed_bits` codes `embed_tokens` as well (no row transform, as FORMAT.md requires for a row
@@ -81,6 +82,8 @@ def plan_for(config: dict, bits: int = 3, embed_bits: int | None = None, layers:
             plan.modules[f"layers.{i}.{leaf}"] = {"bits": int(bits)}
     if embed_bits:
         plan.modules[EMBED_KEY] = {"bits": int(embed_bits), "rows_block": 0}
+    if head_bits:
+        plan.modules[HEAD_KEY] = {"bits": int(head_bits)}
     for rec in plan.modules.values():
         rec.setdefault("block_rule", blocks)
     return plan
@@ -95,7 +98,8 @@ def module_blocks(rec: dict, n: int, k: int) -> tuple[int, int]:
 def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: str | None = "cuda",
                         seed: int = 0, fill: float = 0.95, shard_bytes: int = 4 << 30,
                         verify: str = "sample", log=print, keep: tuple[str, ...] = ("language_model", "lm_head"),
-                        config_patch: dict | None = None) -> dict:
+                        config_patch: dict | None = None, imatrix: str | Path | None = None,
+                        refit: str = "none") -> dict:
     """Write a native_trellis export of `src` into `dst`.  Returns the run's statistics.
 
     `keep`: tensors whose name contains none of these substrings are dropped (the vision tower and the
@@ -105,8 +109,13 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
     from safetensors import safe_open
     from safetensors.torch import save_file
 
+    from . import imatrix as IM
+
     src, dst = Path(src), Path(dst)
     dst.mkdir(parents=True, exist_ok=True)
+    stats = IM.read(imatrix) if imatrix else {}
+    if imatrix:
+        log(f"imatrix: {len(stats)} tensors from {imatrix}")
     config = json.loads((src / "config.json").read_text())
     index = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
     names = [n for n in index if any(s in n for s in keep)]
@@ -154,8 +163,10 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
                 w = f.get_tensor(name).float().numpy()
                 n, k = w.shape
                 rb, cb = module_blocks(rec, n, k)
+                h = IM.for_module(stats, key, k) if stats else None
                 coded = E.quantize_matrix(w, rec["bits"], rows_block=rb, cols_block=cb, seed=seed,
-                                          fill=fill, device=device, verify=verify)
+                                          fill=fill, device=device, verify=verify, refit=refit,
+                                          importance=h)
                 base = name[: -len(".weight")]
                 for part, value in coded.tensors().items():
                     put(f"{base}.{part}", torch.from_numpy(np.ascontiguousarray(value)))
@@ -163,6 +174,7 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
                 stats["modules"] += 1
                 stats["coded_bytes"] += coded.nbytes()
                 stats["errors"][key] = round(coded.rel_error, 5)
+                plan.modules[key]["imatrix"] = h is not None
                 log(f"{key:<44} {coded.bits}b {w.shape} rows={coded.record['rows']:<8} "
                     f"cols={coded.record['cols']:<8} rel={coded.rel_error:.4f} clip={coded.clipped * 100:.3f}%")
                 del w, coded
@@ -211,6 +223,8 @@ def main(argv=None):
     p.add_argument("dst", type=Path)
     p.add_argument("--bits", type=int, default=3)
     p.add_argument("--embed-bits", type=int, default=None)
+    p.add_argument("--head-bits", type=int, default=None,
+                   help="code lm_head as one matrix (the published file bands it by token frequency)")
     p.add_argument("--device", default="cuda")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--fill", type=float, default=0.95,
@@ -218,13 +232,20 @@ def main(argv=None):
                         "0.9-0.95 is the flat optimum at 3 bits, 1.0 at 2 bits, and the difference "
                         "between them is under 0.5%% either way")
     p.add_argument("--blocks", default="default", choices=("default", "release"))
+    p.add_argument("--imatrix", type=Path, default=None,
+                   help="a llama-imatrix GGUF: weight each module's error by its input channels' "
+                        "activation power, through the format's own `pre` scales")
+    p.add_argument("--refit", default="none", choices=("none", "post", "su", "both"),
+                   help="least-squares scale fine-tuning after the Viterbi")
     p.add_argument("--verify", default="sample", choices=("none", "sample", "full"))
     p.add_argument("--shard-gib", type=float, default=4.0)
     args = p.parse_args(argv)
     config = json.loads((args.src / "config.json").read_text())
-    plan = plan_for(config, bits=args.bits, embed_bits=args.embed_bits, blocks=args.blocks)
+    plan = plan_for(config, bits=args.bits, embed_bits=args.embed_bits, blocks=args.blocks,
+                    head_bits=args.head_bits)
     quantize_checkpoint(args.src, args.dst, plan, device=args.device, seed=args.seed, fill=args.fill,
-                        verify=args.verify, shard_bytes=int(args.shard_gib * (1 << 30)))
+                        verify=args.verify, shard_bytes=int(args.shard_gib * (1 << 30)),
+                        imatrix=args.imatrix, refit=args.refit)
 
 
 if __name__ == "__main__":

@@ -55,6 +55,9 @@ def kernel_codebook(device="cuda") -> np.ndarray:
     return np.rint(v).astype(np.int16)
 
 
+QUEUED_WAVES = 4      # must match the .cu launcher: resident waves queued per launch
+
+
 def quantize_tiles(target: np.ndarray, bits: int, device="cuda",
                    scratch_bytes: int = 6 << 30) -> tuple[np.ndarray, np.ndarray]:
     """Quantize (T, 256) ring-order targets in grid units.  Returns (windows uint16, values int16)."""
@@ -69,7 +72,7 @@ def quantize_tiles(target: np.ndarray, bits: int, device="cuda",
     resident, _shmem, hist_per_tile, cost_per_tile = ext.scratch(dev.index or 0, bits)
     # one wave of tiles, or as many as the scratch budget allows
     per_tile = 2 * hist_per_tile + 2 * cost_per_tile
-    batch = int(max(1, min(resident, scratch_bytes // max(per_tile, 1))))
+    batch = int(max(1, min(resident * QUEUED_WAVES, scratch_bytes // max(per_tile, 1))))
     temp_edges = torch.empty(batch * hist_per_tile, dtype=torch.int16, device=dev)
     temp_costs = torch.empty(max(batch * cost_per_tile, 1), dtype=torch.float16, device=dev)
 

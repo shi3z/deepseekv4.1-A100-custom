@@ -174,7 +174,8 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
                     seed: int = 0, fill: float = 0.95, device=None, dtype=None,
                     row_scale: np.ndarray | None = None, tile_batch: int | None = None,
                     kernel: bool | None = None, verify: str = "sample",
-                    row_chunk: int | None = None, refit: str = "none") -> Coded:
+                    row_chunk: int | None = None, refit: str = "none",
+                    importance: np.ndarray | None = None, importance_clamp: float = 4.0) -> Coded:
     """Quantize an (N, K) weight matrix (row = output, column = input, as in a checkpoint).
 
     `rows_block` / `cols_block`: the Hadamard block of each side, 0 for identity, None for
@@ -192,6 +193,12 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
     rb = default_block(n) if rows_block is None else int(rows_block)
     cb = default_block(k) if cols_block is None else int(cols_block)
     su, sv = signs(k, "in", seed), signs(n, "out", seed)
+    if importance is not None:                 # diagonal-Hessian weighting, folded into `pre`
+        from .imatrix import importance_scale
+        h = np.ascontiguousarray(importance, dtype=np.float32)
+        if h.shape != (k,):
+            raise ValueError(f"importance must have {k} entries, got {h.shape}")
+        su = su * importance_scale(h, clamp=importance_clamp)
     cuda = device is not None and str(device) != "cpu"
     if kernel is None:
         kernel = cuda

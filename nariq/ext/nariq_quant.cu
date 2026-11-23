@@ -26,6 +26,7 @@
 #define RING 256
 #define NT 512                      // threads per block; each step has (65536 >> K) / 2 half2 units
 #define SHARED_COSTS_MIN_K 2
+#define QUEUED_WAVES 4      // launches per host round trip, in resident waves
 
 union half_uint16 { uint16_t as_uint16; half as_half; __device__ half_uint16(uint16_t u) : as_uint16(u) {} };
 
@@ -315,7 +316,10 @@ void nariq_quantize_tiles(at::Tensor input_tiles, at::Tensor output_tiles, at::T
     int64_t batch = temp_edges.numel() / ((int64_t) RING * edges);
     if (bits < SHARED_COSTS_MIN_K)
         batch = std::min(batch, temp_costs.numel() / (2 * (int64_t) edges));
-    batch = std::min(batch, resident);
+    // More than one resident wave per launch: the blocks queue, but each launch costs a host round
+    // trip, and a whole-model run makes hundreds of thousands of them.  The scratch is per tile, so
+    // the only limit is what the caller allocated.
+    batch = std::min(batch, resident * QUEUED_WAVES);
     TORCH_CHECK(batch > 0, "scratch must hold at least one tile");
 
     auto kernel = kernel_for((int) bits);
