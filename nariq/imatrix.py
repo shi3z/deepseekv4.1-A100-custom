@@ -39,10 +39,10 @@ LEAF_SOURCES = {
     "self_attn.o_proj": ("attn_output",),
     "linear_attn.in_proj_qkv": ("attn_qkv_gate", "attn_qkv", "attn_gate"),
     "linear_attn.in_proj_z": ("attn_qkv_gate", "attn_gate", "attn_qkv"),
-    "linear_attn.in_proj_a": ("ssm_beta_alpha_cat", "ssm_alpha", "ssm_beta", "attn_qkv_gate"),
-    "linear_attn.in_proj_b": ("ssm_beta_alpha_cat", "ssm_beta", "ssm_alpha", "attn_qkv_gate"),
+    "linear_attn.in_proj_a": ("ssm_beta_alpha", "ssm_beta_alpha_cat", "ssm_alpha", "ssm_beta", "attn_qkv_gate"),
+    "linear_attn.in_proj_b": ("ssm_beta_alpha", "ssm_beta_alpha_cat", "ssm_beta", "ssm_alpha", "attn_qkv_gate"),
     "linear_attn.out_proj": ("ssm_out",),
-    "embed_tokens": (),
+    "embed_tokens": (),      # a row lookup, not a matmul: no activation statistics
 }
 
 
@@ -67,6 +67,9 @@ def read(path: str | Path) -> dict[str, np.ndarray]:
 
 def for_module(stats: dict[str, np.ndarray], key: str, k: int) -> np.ndarray | None:
     """The input-channel power of an export module key like `layers.3.mlp.gate_proj`, or None."""
+    if key == "lm_head":
+        value = stats.get("output.weight")
+        return value if value is not None and value.size == k else None
     if not key.startswith("layers."):
         return None
     parts = key.split(".", 2)
@@ -78,15 +81,20 @@ def for_module(stats: dict[str, np.ndarray], key: str, k: int) -> np.ndarray | N
     return None
 
 
-def importance_scale(h: np.ndarray, clamp: float = 4.0, floor: float = 1e-8) -> np.ndarray:
-    """The `pre` magnitude of a diagonal-Hessian weighting: 1/sqrt(h), normalised and clamped.
+def importance_scale(h: np.ndarray, alpha: float = 0.5, clamp: float = 16.0,
+                     floor: float = 1e-8) -> np.ndarray:
+    """The `pre` magnitude of a diagonal-Hessian weighting: h^(-alpha/2), normalised and clamped.
 
-    Normalised to geometric mean 1 so the block scales stay where they were, and clamped to
-    [1/clamp, clamp] because an unbounded per-column scale would undo the rotation's incoherence --
-    a column scaled 100x before the Hadamard is a structure the trellis then has to spend bits on.
+    alpha = 1 is the exact diagonal-Hessian weighting; smaller values temper it, as AWQ-style methods
+    do, because h is estimated from a short calibration run and the diagonal is only part of the
+    Hessian.  Swept on real 3-bit modules against the activation-weighted error: 0.5 wins
+    (blk.0.mlp.down_proj 0.1304 -> 0.1049, blk.0.linear_attn.out_proj 0.1308 -> 0.0392), with 0.25
+    close behind and 1.0 clearly worse.  A clamp of 16 is where the sweep flattens.  Normalised to geometric mean 1 so the block scales stay where they were, and clamped to
+    [1/clamp, clamp]: activation power spans seven orders of magnitude here, and an unbounded
+    per-column scale would hand the whole block scale to one column.
     """
     h = np.asarray(h, dtype=np.float64)
     h = np.maximum(h, max(float(h.max()) * floor, np.finfo(np.float64).tiny))
-    scale = 1.0 / np.sqrt(h)
+    scale = h ** (-0.5 * float(alpha))
     scale /= np.exp(np.log(scale).mean())
     return np.clip(scale, 1.0 / clamp, clamp).astype(np.float32)

@@ -113,9 +113,10 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
 
     src, dst = Path(src), Path(dst)
     dst.mkdir(parents=True, exist_ok=True)
-    stats = IM.read(imatrix) if imatrix else {}
+    # `imstats`, not `stats`: the run's own statistics dict below owns that name
+    imstats = IM.read(imatrix) if imatrix else {}
     if imatrix:
-        log(f"imatrix: {len(stats)} tensors from {imatrix}")
+        log(f"imatrix: {len(imstats)} tensors from {imatrix}")
     config = json.loads((src / "config.json").read_text())
     index = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
     names = [n for n in index if any(s in n for s in keep)]
@@ -163,7 +164,7 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
                 w = f.get_tensor(name).float().numpy()
                 n, k = w.shape
                 rb, cb = module_blocks(rec, n, k)
-                h = IM.for_module(stats, key, k) if stats else None
+                h = IM.for_module(imstats, key, k) if imstats else None
                 coded = E.quantize_matrix(w, rec["bits"], rows_block=rb, cols_block=cb, seed=seed,
                                           fill=fill, device=device, verify=verify, refit=refit,
                                           importance=h)
@@ -175,8 +176,11 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
                 stats["coded_bytes"] += coded.nbytes()
                 stats["errors"][key] = round(coded.rel_error, 5)
                 plan.modules[key]["imatrix"] = h is not None
+                if h is not None:
+                    stats.setdefault("weighted_errors", {})[key] = round(coded.weighted_error, 5)
                 log(f"{key:<44} {coded.bits}b {w.shape} rows={coded.record['rows']:<8} "
-                    f"cols={coded.record['cols']:<8} rel={coded.rel_error:.4f} clip={coded.clipped * 100:.3f}%")
+                    f"cols={coded.record['cols']:<8} rel={coded.rel_error:.4f} clip={coded.clipped * 100:.3f}%"
+                    + (f" weighted={coded.weighted_error:.4f}" if h is not None else " (no imatrix)"))
                 del w, coded
     flush()
 

@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Take a native_trellis export to a measured NariQ GGUF: convert, check, perplexity, KL.
+
+    python -m nariq.tools.evaluate EXPORT_DIR OUT.gguf --reference BF16.gguf
+
+Steps, each skipped when its output already exists:
+
+  1. `convert_hf_to_gguf.py` -> the NariQ GGUF
+  2. `nariq/decode_reference.py` -> a dense BF16 decode of it, and `roundtrip_check` over a few of its
+     coded tensors: this is what proves the file says what the encoder meant
+  3. `llama-perplexity` on wikitext-2
+  4. `test-trellis-model` + `compare_logits.py` against the BF16 model (quality) and against the file's
+     own dense decode (a runtime check of the kernels, which is what the fork's release gate measures)
+
+Everything is run through the fork's own binaries.  The report is written next to the GGUF.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from nariq.tools import measure  # noqa: E402
+
+FORK = measure.FORK
+CPU_BUILD = Path(os.environ.get("NARIQ_LLAMA_CPU_BUILD", str(FORK / "build-cpu")))
+
+
+def convert(export: Path, gguf: Path) -> None:
+    if gguf.exists():
+        print(f"= {gguf} exists")
+        return
+    measure.run([sys.executable, FORK / "convert_hf_to_gguf.py", export, "--outfile", gguf,
+                 "--outtype", "bf16", "--no-mtp"], log=gguf.with_suffix(".convert.log"))
+
+
+def dense(gguf: Path, out: Path) -> None:
+    if out.exists():
+        print(f"= {out} exists")
+        return
+    measure.run([sys.executable, FORK / "nariq" / "decode_reference.py", gguf, out,
+                 "--library", CPU_BUILD / "bin" / "libggml-base.so", "--outtype", "bf16",
+                 "--threads", 8], log=out.with_suffix(".decode.log"))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("export", type=Path)
+    ap.add_argument("gguf", type=Path)
+    ap.add_argument("--reference", type=Path, default=None, help="BF16 GGUF for the quality KL")
+    ap.add_argument("--modules", type=int, default=6, help="coded tensors to round-trip check")
+    ap.add_argument("--ngl", type=int, default=99)
+    ap.add_argument("--chunks", type=int, default=32)
+    ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--skip-dense", action="store_true")
+    args = ap.parse_args(argv)
+
+    report: dict = {"export": str(args.export), "gguf": str(args.gguf)}
+    convert(args.export, args.gguf)
+    report["bytes"] = args.gguf.stat().st_size
+
+    if not args.skip_dense:
+        densefile = args.gguf.with_name(args.gguf.stem + "-dense.gguf")
+        dense(args.gguf, densefile)
+        out = measure.run([sys.executable, "-m", "nariq.tools.roundtrip_check", args.export,
+                           args.gguf, densefile, "--modules", args.modules])
+        report["roundtrip"] = out.strip().splitlines()[-1]
+        report["runtime_kl"] = measure.kl(densefile, args.gguf,
+                                          args.gguf.with_name(args.gguf.stem + "-klrt"), measure.PROMPT,
+                                          args.ngl, 512, 32, args.threads, 1e-3, 0.98)
+
+    report["ppl"] = measure.perplexity(args.gguf, measure.WIKITEXT, args.ngl, 2048, args.chunks,
+                                       args.threads, args.gguf.with_suffix(".ppl.json"))
+    if args.reference:
+        report["quality_kl"] = measure.kl(args.reference, args.gguf,
+                                          args.gguf.with_name(args.gguf.stem + "-klq"), measure.PROMPT,
+                                          args.ngl, 512, 32, args.threads, 1.0, 0.0)
+    path = args.gguf.with_suffix(".report.json")
+    path.write_text(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

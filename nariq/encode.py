@@ -50,6 +50,7 @@ class Coded:
     row_scale: np.ndarray               # (N,) float32   -> trellis_post = sv * row_scale
     record: dict = field(default_factory=dict)
     rel_error: float = float("nan")     # ||W_hat - W||_F / ||W||_F of the decoded result
+    weighted_error: float = float("nan")  # the same, with each input column weighted by its activation power
     clipped: float = float("nan")       # fraction of targets outside the grid's range
 
     @property
@@ -175,7 +176,8 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
                     row_scale: np.ndarray | None = None, tile_batch: int | None = None,
                     kernel: bool | None = None, verify: str = "sample",
                     row_chunk: int | None = None, refit: str = "none",
-                    importance: np.ndarray | None = None, importance_clamp: float = 4.0) -> Coded:
+                    importance: np.ndarray | None = None, importance_clamp: float = 16.0,
+                    importance_alpha: float = 0.5) -> Coded:
     """Quantize an (N, K) weight matrix (row = output, column = input, as in a checkpoint).
 
     `rows_block` / `cols_block`: the Hadamard block of each side, 0 for identity, None for
@@ -198,7 +200,7 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
         h = np.ascontiguousarray(importance, dtype=np.float32)
         if h.shape != (k,):
             raise ValueError(f"importance must have {k} entries, got {h.shape}")
-        su = su * importance_scale(h, clamp=importance_clamp)
+        su = su * importance_scale(h, alpha=importance_alpha, clamp=importance_clamp)
     cuda = device is not None and str(device) != "cpu"
     if kernel is None:
         kernel = cuda
@@ -264,6 +266,9 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
                 torch.from_numpy(values.astype(np.float32)).to(dev), k, b - a).to(torch.int8).cpu().numpy()
         clipped = clipped_n / float(n) / k
 
+        hw = (torch.from_numpy(np.ascontiguousarray(importance, dtype=np.float32)).to(dev)
+              if importance is not None else None)
+
         def pass_over(stats: str):
             """One pass over the row chunks: returns (err_sq, w_sq) and, for `stats`, the least-squares
             numerators and denominators of the per-row ("post") or per-column ("su") rescale."""
@@ -277,12 +282,16 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
                 orig = torch.from_numpy(w[a:b]).to(dev)
                 err_sq += float(((hat - orig) ** 2).sum())
                 w_sq += float((orig ** 2).sum())
-                if stats == "post":
-                    num[a:b] = (orig * hat).sum(dim=1).to(torch.float64)
-                    den[a:b] = (hat * hat).sum(dim=1).to(torch.float64)
+                if stats == "post":   # weighted by the activation power, when it is known
+                    wj = hw[None, :] if hw is not None else 1.0
+                    num[a:b] = (orig * hat * wj).sum(dim=1).to(torch.float64)
+                    den[a:b] = (hat * hat * wj).sum(dim=1).to(torch.float64)
                 elif stats == "su":
                     num += (orig * hat).sum(dim=0).to(torch.float64)
                     den += (hat * hat).sum(dim=0).to(torch.float64)
+                elif stats == "weighted" and hw is not None:
+                    num[:k] += (((hat - orig) ** 2).sum(dim=0) * hw).to(torch.float64)
+                    den[:k] += ((orig ** 2).sum(dim=0) * hw).to(torch.float64)
                 del grid, hat, orig
             return err_sq, w_sq, num, den
 
@@ -297,8 +306,10 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
                 post = post * ratio
             else:
                 sut = sut * ratio
-        err_sq, w_sq, _, _ = pass_over("none")
+        err_sq, w_sq, wnum, wden = pass_over("weighted" if importance is not None else "none")
         rel = (err_sq / w_sq) ** 0.5 if w_sq > 0 else 0.0
+        weighted = (float(wnum.sum() / wden.sum().clamp(min=1e-30)) ** 0.5
+                    if importance is not None else float("nan"))
         rs = post / svt                               # post = sv * row_scale, and sv stays the signs
         su = sut.cpu().numpy().astype(np.float32)
         scale, su_out, rs_out = scale.cpu().numpy(), su, rs.cpu().numpy().astype(np.float32)
@@ -324,12 +335,13 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
         words = F.pack(windows, bits).reshape(*F.tile_order(k, n)[::-1], 8 * bits)
         su_out, rs_out = su, rs
         rel = float("nan")
+        weighted = float("nan")
 
     kt, nt = F.tile_order(k, n)
     u16 = words.reshape(nt, kt, -1).view(np.uint16).reshape(nt, kt, 16 * bits)
     codes = np.ascontiguousarray(u16.transpose(1, 0, 2)).view(np.int16)
     coded = Coded(bits=bits, k=k, n=n, trellis=codes, block_scale=scale, su=su_out, sv=sv,
-                  row_scale=rs_out, clipped=clipped,
+                  row_scale=rs_out, clipped=clipped, weighted_error=weighted,
                   record={"bits": bits, "rows": side_name(rb), "cols": side_name(cb)})
 
     if verify != "none" and not cuda:
