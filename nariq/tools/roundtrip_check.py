@@ -79,7 +79,8 @@ def main(argv=None):
                          "instead of reading a dense file (no 55 GiB intermediate for a 27B model)")
     ap.add_argument("--modules", type=int, default=0, help="check only this many (0 = all)")
     ap.add_argument("--skip-embed", action="store_true",
-                    help="skip token_embd: 1.27e9 weights, minutes per pass, and no new format coverage")
+                    help="skip token_embd and any banded head: 1.27e9 weights each, minutes per pass, "
+                         "and no coverage the block modules do not already give")
     args = ap.parse_args(argv)
 
     index = json.loads((args.export / "model.safetensors.index.json").read_text())["weight_map"]
@@ -97,15 +98,16 @@ def main(argv=None):
     trl = {getattr(gguf.GGMLQuantizationType, f"TRL{i}") for i in range(1, 7)}
     names = [n for n, t in coded.items() if t.tensor_type in trl]
     if args.skip_embed:
-        names = [n for n in names if not n.startswith("token_embd")]
+        names = [n for n in names if not n.startswith(("token_embd", "output.band"))]
     if args.modules:
         names = names[:args.modules]
 
-    bad = 0
+    bad = skipped = 0
     for name in names:
         key = export_key(name)
         if key is None:
             print(f"{name:<34} SKIP (no export key; banded heads are not handled here)")
+            skipped += 1
             continue
         w = E.reconstruct(load_coded(args.export, index, records, key))
         base = name[: -len(".weight")]
@@ -135,7 +137,9 @@ def main(argv=None):
         print(f"{name:<34} {key:<36} pout={'y' if pout is not None else 'n'} "
               f"pin={'y' if pin is not None else 'n'}  {'match' if ok else 'MISMATCH'}")
     how = "exactly (f32)" if args.oracle else "in bf16"
-    print(f"\n{len(names) - bad}/{len(names)} coded tensors decode to our own reconstruction {how}")
+    checked = len(names) - skipped
+    print(f"\n{checked - bad}/{checked} checked coded tensors decode to our own reconstruction {how}"
+          + (f", {skipped} skipped" if skipped else ""))
     return 1 if bad else 0
 
 
