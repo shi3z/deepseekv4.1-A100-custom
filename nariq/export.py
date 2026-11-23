@@ -38,6 +38,33 @@ EMBED_KEY = "embed_tokens"
 HEAD_KEY = "lm_head"        # an unbanded coded output head; the published file uses 16 frequency bands
 
 
+
+def band_sizes(vocab: int, bands: int, unit: int = 128) -> list[int]:
+    """Row counts of a banded head: `bands` nearly equal multiples of `unit` summing to `vocab`.
+
+    The unit is what gives each band a usable row Hadamard (`default_block` of 15488 is 128, of 15616
+    is 256).  The published 3.0bpw file's 16 bands over 248,320 tokens are exactly this: twelve of
+    15,488 and four of 15,616, the larger ones every fourth band.
+    """
+    if vocab % unit:
+        raise ValueError(f"a banded head needs a vocabulary that is a multiple of {unit}, got {vocab}")
+    blocks, extra = divmod(vocab // unit, bands)
+    if blocks < 1:
+        raise ValueError(f"{bands} bands do not fit {vocab} tokens in units of {unit}")
+    bigger = {(j + 1) * bands // extra - 1 for j in range(extra)} if extra else set()
+    sizes = [unit * (blocks + (1 if i in bigger else 0)) for i in range(bands)]
+    assert sum(sizes) == vocab, (sizes, vocab)
+    return sizes
+
+
+def band_bits(spec: str, bands: int) -> list[int]:
+    """`"6,4,3,2"` -> one bitrate per band, the last value repeating (the published file's shape)."""
+    given = [int(x) for x in str(spec).replace(" ", "").split(",") if x]
+    if not given:
+        raise ValueError("empty band bit spec")
+    return (given + [given[-1]] * bands)[:bands]
+
+
 @dataclass
 class Plan:
     """Which modules to code, and how.  Keys are module names without the model prefix."""
@@ -99,7 +126,8 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
                         seed: int = 0, fill: float = 0.95, shard_bytes: int = 4 << 30,
                         verify: str = "sample", log=print, keep: tuple[str, ...] = ("language_model", "lm_head"),
                         config_patch: dict | None = None, imatrix: str | Path | None = None,
-                        refit: str = "none") -> dict:
+                        refit: str = "none", head_bands: int = 0, head_band_bits: str = "6,4,3,2",
+                        vocab_order: str | Path | None = None) -> dict:
     """Write a native_trellis export of `src` into `dst`.  Returns the run's statistics.
 
     `keep`: tensors whose name contains none of these substrings are dropped (the vision tower and the
@@ -120,6 +148,13 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
     config = json.loads((src / "config.json").read_text())
     index = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
     names = [n for n in index if any(s in n for s in keep)]
+    head_name = next((n for n in names if n.endswith("lm_head.weight")), None)
+    if head_bands:
+        if head_name is None:
+            raise ValueError("a banded head was asked for but the checkpoint has no lm_head.weight")
+        if vocab_order is None:
+            raise ValueError("a banded head needs --vocab-order (nariq.tools.vocab_order)")
+        names = [n for n in names if n != head_name]     # the bands replace it
     stats = {"modules": 0, "coded_bytes": 0, "plain_bytes": 0, "errors": {}, "started": time.time()}
 
     # Shards are written as they fill, so a 27B run never holds the whole output in RAM; the HF
@@ -182,6 +217,33 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
                     f"cols={coded.record['cols']:<8} rel={coded.rel_error:.4f} clip={coded.clipped * 100:.3f}%"
                     + (f" weighted={coded.weighted_error:.4f}" if h is not None else " (no imatrix)"))
                 del w, coded
+    if head_bands:
+        order = np.load(vocab_order).astype(np.int64)
+        with safe_open(src / index[head_name], framework="pt") as f:
+            head = f.get_tensor(head_name).float().numpy()
+        n_rows, kk = head.shape
+        if order.shape != (n_rows,) or not np.array_equal(np.sort(order), np.arange(n_rows)):
+            raise ValueError(f"{vocab_order}: not a permutation of {n_rows} tokens")
+        sizes = band_sizes(n_rows, head_bands)
+        bits_per = band_bits(head_band_bits, head_bands)
+        records, start = [], 0
+        for b, (n_b, bits_b) in enumerate(zip(sizes, bits_per)):
+            rows = order[start:start + n_b]
+            coded = E.quantize_matrix(head[rows], bits_b, seed=seed, fill=fill, device=device,
+                                      verify=verify, refit=refit)
+            for part, value in coded.tensors().items():
+                put(f"lm_head.band{b:02d}_{part}", torch.from_numpy(np.ascontiguousarray(value)))
+            records.append({"key": f"lm_head.band{b:02d}", "n": int(n_b), "record": coded.record})
+            stats["modules"] += 1
+            stats["coded_bytes"] += coded.nbytes()
+            stats["errors"][f"lm_head.band{b:02d}"] = round(coded.rel_error, 5)
+            log(f"{'lm_head.band%02d' % b:<44} {bits_b}b ({n_b}, {kk}) rows={coded.record['rows']:<8} "
+                f"cols={coded.record['cols']:<8} rel={coded.rel_error:.4f} clip={coded.clipped * 100:.3f}%")
+            start += n_b
+            del coded
+        put("lm_head.vocab_order", torch.from_numpy(order.astype(np.int32)))
+        del head
+
     flush()
 
     total = len(parts)
@@ -203,6 +265,8 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
     out_config["quantization_config"] = {"quant_method": "native_trellis", "version": 1,
                                          "produced_by": "nariq encoder (github: this repo, nariq/)",
                                          "modules": plan.modules}
+    if head_bands:
+        out_config["quantization_config"]["lm_head"] = {"vocab": int(n_rows), "bands": records}
     out_config.update(config_patch or {})
     (dst / "config.json").write_text(json.dumps(out_config, indent=2))
     for extra in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
@@ -241,6 +305,12 @@ def main(argv=None):
                         "activation power, through the format's own `pre` scales")
     p.add_argument("--refit", default="none", choices=("none", "post", "su", "both"),
                    help="least-squares scale fine-tuning after the Viterbi")
+    p.add_argument("--head-bands", type=int, default=0,
+                   help="code lm_head as this many frequency bands (the published file uses 16)")
+    p.add_argument("--head-band-bits", default="6,4,3,2",
+                   help="bits per band, the last value repeating")
+    p.add_argument("--vocab-order", type=Path, default=None,
+                   help="token ids in frequency order (nariq.tools.vocab_order)")
     p.add_argument("--plan", type=Path, default=None,
                    help="a bit allocation from nariq.tools.bit_plan: {\"modules\": {key: {\"bits\": n}}}")
     p.add_argument("--verify", default="sample", choices=("none", "sample", "full"))
@@ -259,7 +329,8 @@ def main(argv=None):
         plan.note = f"allocated from {args.plan}"
     quantize_checkpoint(args.src, args.dst, plan, device=args.device, seed=args.seed, fill=args.fill,
                         verify=args.verify, shard_bytes=int(args.shard_gib * (1 << 30)),
-                        imatrix=args.imatrix, refit=args.refit)
+                        imatrix=args.imatrix, refit=args.refit, head_bands=args.head_bands,
+                        head_band_bits=args.head_band_bits, vocab_order=args.vocab_order)
 
 
 if __name__ == "__main__":

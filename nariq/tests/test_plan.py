@@ -61,6 +61,32 @@ class TestPlan(unittest.TestCase):
         self.assertEqual(X.module_blocks({"rows_block": 0}, 17408, 5120), (0, 1024))
 
 
+class TestBands(unittest.TestCase):
+    def test_reproduces_the_published_split(self):
+        """16 bands over 248,320 tokens: twelve of 15,488 and four of 15,616, every fourth band."""
+        sizes = X.band_sizes(248320, 16)
+        self.assertEqual(sum(sizes), 248320)
+        self.assertEqual(sizes.count(15488), 12)
+        self.assertEqual(sizes.count(15616), 4)
+        self.assertEqual([i for i, n in enumerate(sizes) if n == 15616], [3, 7, 11, 15])
+
+    def test_always_sums_and_stays_a_multiple_of_the_unit(self):
+        for vocab, bands, unit in ((2048, 3, 16), (1024, 4, 16), (248320, 8, 128), (248320, 1, 128),
+                                   (4096, 5, 16), (65536, 7, 256)):
+            sizes = X.band_sizes(vocab, bands, unit)
+            self.assertEqual(sum(sizes), vocab, (vocab, bands, unit))
+            self.assertEqual(len(sizes), bands)
+            self.assertTrue(all(n % unit == 0 and n > 0 for n in sizes))
+            self.assertLessEqual(max(sizes) - min(sizes), unit)
+
+    def test_band_bits_repeat_the_last(self):
+        self.assertEqual(X.band_bits("6,4,3,2", 16), [6, 4, 3, 2] + [2] * 12)
+        self.assertEqual(X.band_bits("3", 4), [3, 3, 3, 3])
+        self.assertEqual(X.band_bits("6,4,3,2", 2), [6, 4])
+        with self.assertRaises(ValueError):
+            X.band_bits("", 4)
+
+
 class TestImportance(unittest.TestCase):
     def test_scale_is_the_weighting_the_algebra_asks_for(self):
         rng = np.random.default_rng(0)
