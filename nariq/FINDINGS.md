@@ -194,3 +194,47 @@ The reference's own `|pre|` is flat to +-2.5% and uncorrelated with anything we 
 `--imatrix` because the mechanism is right and the proxy may be worth it on other objectives, but it
 is not a default, and the honest next step is a full-Hessian sequential quantizer rather than a better
 exponent.
+
+## Appendix: the artefacts and the commands that made them
+
+Everything lives on /mnt/ssd (the root filesystem on this box has ~1 GiB free).  Clones:
+`/mnt/ssd/git/nari-llama.cpp` at 8e0e016 with `build-cpu` (the oracle) and `build-cuda` (sm_80,
+`llama-perplexity`, `test-trellis-model`), `/mnt/ssd/git/exllamav3` at 8c593e4.
+
+| artefact | what it is |
+| --- | --- |
+| `/mnt/ssd/nariq-ref/Qwen3.8-27B-NariQ-3.0bpw.gguf` | the published reference, sha256 matching `nariq/run.sh`'s pin |
+| `/mnt/ssd/nariq-work/qwen38-27b-bf16.gguf` | the BF16 baseline, 51 GiB, from the same checkpoint |
+| `/mnt/ssd/nariq-work/imatrix-wiki.gguf` | `llama-imatrix`, 64 chunks of wikitext-2 train, 400 tensors |
+| `/mnt/ssd/nariq-work/vocab-order.npy` | token ids in frequency order on the same corpus |
+| `/mnt/ssd/nariq-work/energies.json` | S_m per module, for the allocator |
+| `/mnt/ssd/nariq-work/q27b-3bit{,.gguf}` | run A: uniform 3-bit, 2-bit embedding, BF16 head |
+| `/mnt/ssd/nariq-work/q27b-3bit-cal{,.gguf}` | run B: + imatrix weighting, post refit, 3-bit coded head |
+| `/mnt/ssd/nariq-work/q27b-graft-head{,.gguf}` | A's blocks with B's head, for the ablation |
+| `/mnt/ssd/nariq-work/q27b-alloc`, `q27b-alloc-plain` | the allocated runs, with and without the weighting |
+
+```sh
+# the baselines
+python convert_hf_to_gguf.py /mnt/ssd/models/Qwen3.8-27B --outfile bf16.gguf --outtype bf16 --no-mtp
+python -m nariq.tools.measure ppl bf16.gguf --ngl 40 --chunks 32          # 6.1963 +- 0.0831
+python -m nariq.tools.measure ppl Qwen3.8-27B-NariQ-3.0bpw.gguf --chunks 32   # 6.3523 +- 0.0835
+
+# run A, and its measurements
+CUDA_VISIBLE_DEVICES=4 python -m nariq.export /mnt/ssd/models/Qwen3.8-27B q27b-3bit \
+    --bits 3 --embed-bits 2 --fill 0.95 --verify sample
+python -m nariq.tools.evaluate q27b-3bit q27b-3bit.gguf --reference bf16.gguf --skip-dense
+python -m nariq.tools.roundtrip_check q27b-3bit q27b-3bit.gguf --oracle --skip-embed --modules 6
+
+# the ablation
+python -m nariq.tools.graft q27b-3bit q27b-3bit-cal q27b-graft-head --take lm_head
+python -m nariq.tools.evaluate q27b-graft-head q27b-graft-head.gguf --skip-dense
+
+# the allocation
+python -m nariq.tools.bit_plan /mnt/ssd/models/Qwen3.8-27B --imatrix imatrix-wiki.gguf \
+    --errors q27b-3bit/nariq-export.json --energies energies.json --target-bpw 3.0 --out plan-3.0.json
+CUDA_VISIBLE_DEVICES=6 python -m nariq.export /mnt/ssd/models/Qwen3.8-27B q27b-alloc-plain \
+    --bits 3 --embed-bits 2 --head-bits 3 --plan plan-3.0.json --fill 0.95
+```
+
+A whole-model run is ~50 minutes at a uniform 3 bits (71 with the refit pass and a coded head) on one
+A100 and never needs more than about 12 GiB of device memory.
