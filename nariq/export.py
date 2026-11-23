@@ -1,0 +1,223 @@
+"""Quantize a Hugging Face checkpoint into a `native_trellis` export.
+
+The output is an ordinary HF directory whose coded linears are replaced by their NariQ parts
+(`<module>.{trellis, block_scale, su, sv, row_scale}`) and whose `config.json` carries
+
+    "quantization_config": {"quant_method": "native_trellis", "modules": {<key>: record, ...}}
+
+which is what `convert_hf_to_gguf.py` in nari-llama.cpp dispatches on.  Every other tensor is copied
+unchanged, so the converter's usual path writes it.
+
+Nothing here is specific to one architecture beyond the list of module names to code and the plan that
+assigns bits: `plan_for` builds one from a config, and `quantize_checkpoint` takes any plan.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from . import encode as E
+from . import format as F
+
+# The linears a Qwen3.5 dense model codes, as leaf names under `layers.<i>.`.  The published 3.0bpw file
+# codes exactly these (48 linear-attention layers x 5 + 16 full-attention layers x 4 + 64 x 3 = 496
+# coded block modules, which is its 513 side tensors less the embedding and the 16 lm_head bands).
+QWEN35_LINEARS = ("linear_attn.in_proj_a", "linear_attn.in_proj_b", "linear_attn.in_proj_qkv",
+                  "linear_attn.in_proj_z", "linear_attn.out_proj",
+                  "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                  "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
+PREFIXES = ("model.language_model.", "language_model.model.", "language_model.", "model.")
+EMBED_KEY = "embed_tokens"
+
+
+@dataclass
+class Plan:
+    """Which modules to code, and how.  Keys are module names without the model prefix."""
+    modules: dict[str, dict] = field(default_factory=dict)
+    note: str = ""
+
+    def record_key(self, name: str) -> str | None:
+        """The plan key of a tensor name, or None when the tensor is not coded."""
+        module = name.rsplit(".", 1)[0]
+        for prefix in (*PREFIXES, ""):
+            if module.startswith(prefix) and module[len(prefix):] in self.modules:
+                return module[len(prefix):]
+        return None
+
+
+def plan_for(config: dict, bits: int = 3, embed_bits: int | None = None, layers: int | None = None,
+             blocks: dict[int, int] | None = None) -> Plan:
+    """A uniform-bitrate plan for a Qwen3.5 dense text config.
+
+    `embed_bits` codes `embed_tokens` as well (no row transform, as FORMAT.md requires for a row
+    lookup); None leaves it to the converter's usual path.  `blocks` overrides the Hadamard block of a
+    dimension; the default follows the published file.
+    """
+    text = {**config, **config.get("text_config", {})}
+    n_layer = int(layers if layers is not None else text["num_hidden_layers"])
+    kinds = text.get("layer_types") or ["full_attention"] * n_layer
+    plan = Plan(note=f"uniform {bits} bits" + (f", embedding {embed_bits} bits" if embed_bits else ""))
+    for i in range(n_layer):
+        linear = str(kinds[i]) == "linear_attention"
+        for leaf in QWEN35_LINEARS:
+            # the attention family depends on the layer type; the MLP is in every layer
+            if leaf.startswith("linear_attn.") and not linear:
+                continue
+            if leaf.startswith("self_attn.") and linear:
+                continue
+            plan.modules[f"layers.{i}.{leaf}"] = {"bits": int(bits)}
+    if embed_bits:
+        plan.modules[EMBED_KEY] = {"bits": int(embed_bits), "rows_block": 0}
+    for rec in plan.modules.values():
+        rec["blocks"] = dict(blocks or {})
+    return plan
+
+
+def module_blocks(rec: dict, n: int, k: int) -> tuple[int, int]:
+    """(rows_block, cols_block) of a module: the record's overrides, else the published file's rule."""
+    over = rec.get("blocks") or {}
+    rb = rec.get("rows_block", over.get(int(n), E.release_block(n)))
+    cb = rec.get("cols_block", over.get(int(k), E.release_block(k)))
+    return int(rb), int(cb)
+
+
+def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: str | None = "cuda",
+                        seed: int = 0, fill: float = 1.0, shard_bytes: int = 4 << 30,
+                        verify: str = "sample", log=print, keep: tuple[str, ...] = ("language_model", "lm_head"),
+                        config_patch: dict | None = None) -> dict:
+    """Write a native_trellis export of `src` into `dst`.  Returns the run's statistics.
+
+    `keep`: tensors whose name contains none of these substrings are dropped (the vision tower and the
+    MTP block are not part of a NariQ text export).
+    """
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    src, dst = Path(src), Path(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+    config = json.loads((src / "config.json").read_text())
+    index = json.loads((src / "model.safetensors.index.json").read_text())["weight_map"]
+    names = [n for n in index if any(s in n for s in keep)]
+    stats = {"modules": 0, "coded_bytes": 0, "plain_bytes": 0, "errors": {}, "started": time.time()}
+
+    # Shards are written as they fill, so a 27B run never holds the whole output in RAM; the HF
+    # "-of-" names need the total, so they are given at the end by renaming.
+    shard, shard_bytes_used, shard_i, written = {}, 0, 0, {}
+    parts: list[Path] = []
+
+    def flush():
+        nonlocal shard, shard_bytes_used, shard_i
+        if not shard:
+            return
+        shard_i += 1
+        part = dst / f"shard-{shard_i:05d}.safetensors"
+        save_file(shard, str(part), metadata={"format": "pt"})
+        parts.append(part)
+        for name in shard:
+            written[name] = part.name
+        shard = {}
+        shard_bytes_used = 0
+
+    def put(name: str, tensor):
+        nonlocal shard_bytes_used
+        shard[name] = tensor
+        shard_bytes_used += tensor.numel() * tensor.element_size()
+        if shard_bytes_used >= shard_bytes:
+            flush()
+
+    by_file: dict[str, list[str]] = {}
+    for name in names:
+        by_file.setdefault(index[name], []).append(name)
+
+    for file in sorted(by_file):
+        with safe_open(src / file, framework="pt") as f:
+            for name in by_file[file]:
+                key = plan.record_key(name)
+                if key is None or not name.endswith(".weight"):
+                    t = f.get_tensor(name)
+                    put(name, t.contiguous())
+                    stats["plain_bytes"] += t.numel() * t.element_size()
+                    continue
+                rec = plan.modules[key]
+                w = f.get_tensor(name).float().numpy()
+                n, k = w.shape
+                rb, cb = module_blocks(rec, n, k)
+                coded = E.quantize_matrix(w, rec["bits"], rows_block=rb, cols_block=cb, seed=seed,
+                                          fill=fill, device=device, verify=verify)
+                base = name[: -len(".weight")]
+                for part, value in coded.tensors().items():
+                    put(f"{base}.{part}", torch.from_numpy(np.ascontiguousarray(value)))
+                plan.modules[key] = {**rec, **coded.record}
+                stats["modules"] += 1
+                stats["coded_bytes"] += coded.nbytes()
+                stats["errors"][key] = round(coded.rel_error, 5)
+                log(f"{key:<44} {coded.bits}b {w.shape} rows={coded.record['rows']:<8} "
+                    f"cols={coded.record['cols']:<8} rel={coded.rel_error:.4f} clip={coded.clipped * 100:.3f}%")
+                del w, coded
+    flush()
+
+    total = len(parts)
+    rename = {}
+    for i, part in enumerate(parts, start=1):
+        fname = f"model-{i:05d}-of-{total:05d}.safetensors"
+        os.replace(part, dst / fname)
+        rename[part.name] = fname
+    written = {name: rename[file] for name, file in written.items()}
+    (dst / "model.safetensors.index.json").write_text(json.dumps(
+        {"metadata": {"total_size": stats["coded_bytes"] + stats["plain_bytes"]}, "weight_map": written},
+        indent=1))
+
+    text = {**config, **config.get("text_config", {})}
+    out_config = {k: v for k, v in text.items() if k not in ("vision_config", "text_config")}
+    out_config["architectures"] = ["Qwen3_5TextModel"]       # a text-only export, no vision tower
+    out_config["model_type"] = "qwen3_5_text"
+    out_config.pop("mtp_num_hidden_layers", None)            # a native export carries no MTP block
+    out_config["quantization_config"] = {"quant_method": "native_trellis", "version": 1,
+                                         "produced_by": "nariq encoder (github: this repo, nariq/)",
+                                         "modules": plan.modules}
+    out_config.update(config_patch or {})
+    (dst / "config.json").write_text(json.dumps(out_config, indent=2))
+    for extra in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
+                  "special_tokens_map.json", "generation_config.json", "chat_template.jinja",
+                  "preprocessor_config.json"):
+        if (src / extra).exists():
+            shutil.copy2(src / extra, dst / extra)
+
+    stats["elapsed"] = time.time() - stats["started"]
+    stats["shards"] = total
+    (dst / "nariq-export.json").write_text(json.dumps(stats, indent=2))
+    log(f"{stats['modules']} coded modules, {stats['coded_bytes'] / 2**30:.2f} GiB coded + "
+        f"{stats['plain_bytes'] / 2**30:.2f} GiB plain, {total} shards, {stats['elapsed'] / 60:.1f} min")
+    return stats
+
+
+def main(argv=None):
+    import argparse
+
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("src", type=Path)
+    p.add_argument("dst", type=Path)
+    p.add_argument("--bits", type=int, default=3)
+    p.add_argument("--embed-bits", type=int, default=None)
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--fill", type=float, default=1.0)
+    p.add_argument("--verify", default="sample", choices=("none", "sample", "full"))
+    p.add_argument("--shard-gib", type=float, default=4.0)
+    args = p.parse_args(argv)
+    config = json.loads((args.src / "config.json").read_text())
+    plan = plan_for(config, bits=args.bits, embed_bits=args.embed_bits)
+    quantize_checkpoint(args.src, args.dst, plan, device=args.device, seed=args.seed, fill=args.fill,
+                        verify=args.verify, shard_bytes=int(args.shard_gib * (1 << 30)))
+
+
+if __name__ == "__main__":
+    main()

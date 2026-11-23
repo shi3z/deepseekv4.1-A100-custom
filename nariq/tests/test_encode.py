@@ -118,30 +118,32 @@ class TestEncodeMatrix(unittest.TestCase):
 
     def test_row_hadamard_keeps_row_scale_flat(self):
         rng = np.random.default_rng(12)
-        w = rng.normal(0, 0.1, size=(32, 32)).astype(np.float32)
+        w = rng.normal(0, 0.1, size=(128, 128)).astype(np.float32)
         coded = self.check(w, 3)
-        np.testing.assert_array_equal(coded.row_scale, np.ones(32, dtype=np.float32))
-        np.testing.assert_array_equal(np.abs(coded.su), np.ones(32, dtype=np.float32))
-        np.testing.assert_array_equal(np.abs(coded.sv), np.ones(32, dtype=np.float32))
+        self.assertEqual(coded.rows_block, 128)
+        np.testing.assert_array_equal(coded.row_scale, np.ones(128, dtype=np.float32))
+        np.testing.assert_array_equal(np.abs(coded.su), np.ones(128, dtype=np.float32))
+        np.testing.assert_array_equal(np.abs(coded.sv), np.ones(128, dtype=np.float32))
 
     def test_block_scale_targets_the_grid_std(self):
         rng = np.random.default_rng(13)
         w = rng.normal(0, 0.02, size=(64, 64)).astype(np.float32)
-        coded = E.quantize_matrix(w, 3, device="cpu")
+        coded = E.quantize_matrix(w, 3, device="cpu", rows_block=64, cols_block=64)
         target = E.rotate(w / coded.post[:, None] / coded.su[None, :],
-                          int(coded.record["rows"][3:]), int(coded.record["cols"][3:]))
+                          coded.rows_block, coded.cols_block)
         grid_target = target / np.repeat(coded.block_scale.astype(np.float32), 16)[None, :]
         std = grid_target.reshape(64, 4, 16).std(axis=(0, 2))
         np.testing.assert_allclose(std, F.GRID_STD, rtol=0.05)
 
-    def test_default_block(self):
-        self.assertEqual(E.default_block(5120), 1024)
-        self.assertEqual(E.default_block(17408), 1024)
-        self.assertEqual(E.default_block(10240), 2048)
-        self.assertEqual(E.default_block(15488), 128)
-        self.assertEqual(E.default_block(15616), 256)
-        self.assertEqual(E.default_block(48), 16)
-        self.assertEqual(E.default_block(64, cap=16), 16)
+    def test_blocks_match_the_published_file(self):
+        """Every dimension of the 3.0bpw release, with its descriptor's block."""
+        for n, block in [(10240, 2048), (6144, 2048), (12288, 4096), (17408, 1024), (1024, 1024),
+                         (15488, 128), (15616, 256), (48, 0)]:
+            self.assertEqual(E.default_block(n), block, n)
+            self.assertEqual(E.release_block(n), block, n)
+        self.assertEqual(E.default_block(5120), 1024)      # what the rule gives
+        self.assertEqual(E.release_block(5120), 128)       # what the release uses
+        self.assertEqual(E.default_block(64, cap=16, floor=16), 16)
 
 
 @cuda_only
