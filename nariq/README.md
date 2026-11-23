@@ -76,14 +76,16 @@ Qwen3.8-27B, 26.889 G parameters, wikitext-2 (ctx 2048, 32 chunks) through the f
 | BF16 | 16 | 6.1963 +- 0.0831 | - | - |
 | published NariQ 3.0bpw | 3.010 | 6.3523 +- 0.0835 | 0.1089 | 86.2% |
 | **ours: 3-bit blocks, 2-bit embedding, 16-band head** | **2.943** | **6.3774 +- 0.0863** | 0.0839 | 87.7% |
-| ours + diagonal-Hessian weighting | 2.969 | 6.4977 +- 0.0867 | 0.0880 | 92.3% |
-| ours + weighting + per-module allocation | 3.016 | 6.5253 +- 0.0854 | 0.2191 | 86.2% |
+| ours: + per-module allocation | 3.016 | 6.4940 +- 0.0852 | 0.1801 | 86.2% |
+| ours: + diagonal-Hessian weighting | 2.969 | 6.4977 +- 0.0867 | 0.0880 | 92.3% |
 
-0.025 perplexity behind the reference at 0.067 fewer bits per weight.  The two things that did *not*
-help are as informative as the one that did: a diagonal-Hessian weighting folded into `pre` improves
-the activation-weighted error it optimises by 10-60% per module and costs 0.05 perplexity, and an
-allocation driven by the same statistic costs another 0.03.  The frequency-banded head is what closed
-most of the gap (FINDINGS.md sections 10 and 11).
+0.025 perplexity behind the reference at 0.067 fewer bits per weight, with a uniform bitrate over the
+blocks.  The frequency-banded head is what closed most of the gap: it is both smaller than a uniform
+3-bit head and nine times cheaper in perplexity.  The two things that did *not* help are as
+informative -- a diagonal-Hessian weighting folded into `pre` improves the activation-weighted error
+it optimises by 10-60% per module and costs 0.05 perplexity, and an allocation driven by the same
+statistic costs another 0.05, because an imatrix measures only the input side of a module's
+sensitivity and is not comparable across modules that read different spaces (FINDINGS.md 10-12).
 
 **This is bitstream compatibility plus measurements, not a reproduction of NariQ's quality.**  Nothing
 here rests on the files being readable by the same runtime, and the remaining gap to the reference is

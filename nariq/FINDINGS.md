@@ -239,23 +239,43 @@ It runs: on one A100, `llama-simple -ngl 99` decodes 64 tokens at **40.9 tok/s**
 file, and the prompt "The three laws of robotics are:" produces Asimov's three laws verbatim.  On the
 CPU build the same file runs at 0.41 tok/s (the coded embedding is a CPU path by design).
 
-Where that leaves the comparison:
+Where that leaves the comparison.  Every row is the fork's own `llama-perplexity` over wikitext-2
+(ctx 2048, 32 chunks) and its own `test-trellis-model` + `compare_logits.py` for the KL (65 logit rows,
+the candidate teacher-forced on the reference's tokens):
 
-| model | bits/weight | PPL | mean KL vs BF16 | top-1 |
-| --- | ---: | --- | ---: | ---: |
-| BF16 | 16 | 6.1963 +- 0.0831 | - | - |
-| published NariQ 3.0bpw | 3.010 | 6.3523 +- 0.0835 | 0.1089 | 86.2% |
-| **ours: uniform 3-bit blocks, 2-bit embedding, 16-band head** | **2.943** | **6.3774 +- 0.0863** | 0.0839 | 87.7% |
-| ours + diagonal-Hessian weighting (run B) | 2.969 | 6.4977 +- 0.0867 | 0.0880 | 92.3% |
-| ours + weighting + allocation (run C) | 3.016 | 6.5253 +- 0.0854 | 0.2191 | 86.2% |
+| model | bytes | bits/weight | PPL | mean KL vs BF16 | top-1 |
+| --- | ---: | ---: | --- | ---: | ---: |
+| BF16 | 53,808,276,736 | 16 | 6.1963 +- 0.0831 | - | - |
+| published NariQ 3.0bpw | 10,123,626,592 | 3.010 | 6.3523 +- 0.0835 | 0.1089 | 86.2% |
+| **ours: 3-bit blocks, 2-bit embedding, 16-band head** | 9,895,557,568 | **2.943** | **6.3774 +- 0.0863** | 0.0839 | 87.7% |
+| ours: 3-bit blocks, BF16 head | 12,048,789,056 | 3.583 | 6.3686 +- 0.0861 | 0.0681 | 90.8% |
+| ours: 3-bit blocks, uniform 3-bit head | 9,983,781,216 | 2.969 | 6.4448 | - | - |
+| ours: + per-module allocation (no weighting) | 10,142,685,536 | 3.016 | 6.4940 +- 0.0852 | 0.1801 | 86.2% |
+| ours: + diagonal-Hessian weighting | 9,983,781,280 | 2.969 | 6.4977 +- 0.0867 | 0.0880 | 92.3% |
+| ours: + weighting + allocation | 10,142,685,536 | 3.016 | 6.5253 +- 0.0854 | 0.2191 | 86.2% |
 
-0.025 perplexity behind the reference at 0.067 fewer bits per weight, with a uniform bitrate over the
-blocks.  The reference's remaining advantage is its per-module allocation, and ours made things worse
-because it was driven by the same diagonal activation statistic that section 10 shows to be a poor
-guide here -- it spends bits where that proxy says, and the proxy disagrees with perplexity.  The next
-thing to build is therefore not a better allocator but a better sensitivity signal: a full-Hessian
-sequential quantizer (LDLQ, as exllamav3 does), whose own error estimate can then drive the allocation.
+0.025 perplexity behind the reference at 0.067 fewer bits per weight, with a *uniform* bitrate over the
+blocks.  Both attempts to do better than uniform lost, and they lost for the same reason.
 
+## 12. Why both allocations failed: the imatrix is only half the sensitivity
+
+The allocation is driven by `S_m = sum_j h_j ||W_m[:,j]||^2` and the weighting by `h_j` itself, and `h`
+is the mean square of a module's *input* channels.  That makes `tr(dW H dW^T)` the loss only if the
+module's output error reaches the loss with unit weighting, and it does not: an error in `ffn_down`'s
+output lands directly in the residual stream, while an error in `in_proj_a`'s output passes through a
+DeltaNet gate first.  Worse, `h` is not comparable across modules that read different spaces -- here
+the hidden state's channel power is 0.34 to 198 while the FFN intermediate's is 3.3e-6 to 9.2e-3, four
+orders of magnitude apart for no reason that has anything to do with how much either matters.
+
+So the allocator, told only the input side, took bits away from exactly the matrices that carry the
+model (2 bits for most of `ffn_down`, `out_proj` and `gate_proj`) and gave them to the 48x5120 DeltaNet
+gates, whose total error contribution is negligible however well they are coded.  Doubling the FFN's
+relative error from 0.132 to 0.262 is what the 0.049 perplexity costs.
+
+The fix is not a better allocator but a sensitivity that includes the output side: the Gauss-Newton /
+full-Hessian estimate a sequential quantizer produces as a by-product (LDLQ, as exllamav3 does), or a
+direct measurement of each module's contribution to the loss.  Everything here is ready for either --
+`bit_plan.allocate` takes any per-module error and energy, and `export.py --plan` takes any allocation.
 ## Appendix: the artefacts and the commands that made them
 
 Everything lives on /mnt/ssd (the root filesystem on this box has ~1 GiB free).  Clones:
