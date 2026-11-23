@@ -77,6 +77,8 @@ def main(argv=None):
                     help="decode the coded GGUF in-process with the fork's ggml_trellis_dequantize "
                          "instead of reading a dense file (no 55 GiB intermediate for a 27B model)")
     ap.add_argument("--modules", type=int, default=0, help="check only this many (0 = all)")
+    ap.add_argument("--skip-embed", action="store_true",
+                    help="skip token_embd: 1.27e9 weights, minutes per pass, and no new format coverage")
     args = ap.parse_args(argv)
 
     index = json.loads((args.export / "model.safetensors.index.json").read_text())["weight_map"]
@@ -93,6 +95,8 @@ def main(argv=None):
         dense = {t.name: t for t in gguf.GGUFReader(args.dense).tensors}
     trl = {getattr(gguf.GGMLQuantizationType, f"TRL{i}") for i in range(1, 7)}
     names = [n for n, t in coded.items() if t.tensor_type in trl]
+    if args.skip_embed:
+        names = [n for n in names if not n.startswith("token_embd")]
     if args.modules:
         names = names[:args.modules]
 

@@ -91,11 +91,14 @@ def _ring_bits(words: np.ndarray, bits: int) -> np.ndarray:
     return np.unpackbits(be.reshape(words.shape[0], -1), axis=1)
 
 
-def unpack(words: np.ndarray, bits: int) -> np.ndarray:
+def unpack(words: np.ndarray, bits: int, chunk: int = 1 << 16) -> np.ndarray:
     """(T, nw) uint32 tile words -> (T, 256) uint16 states in ring order.
 
     State p is ring bits [S(p) - 16, S(p)) with S(p) = (p + 1) * bits, read MSB first and wrapped: its low
     `bits` bits are position p's own, the rest are the previous windows' (tail-biting).
+
+    Chunked over tiles: the gather below is 256 x 16 bytes per tile, so a whole embedding matrix
+    (5 million tiles) would be 20 GiB of uint8 and four times that once widened.
     """
     bits = check_bits(bits)
     words = np.atleast_2d(np.asarray(words))
@@ -104,8 +107,11 @@ def unpack(words: np.ndarray, bits: int) -> np.ndarray:
     total = RING * bits
     pos = (window_starts(bits)[:, None] + np.arange(16)[None, :]) % total      # (256, 16), MSB first
     weight = (1 << np.arange(15, -1, -1)).astype(np.uint32)
-    bitstream = _ring_bits(words, bits)
-    return (bitstream[:, pos].astype(np.uint32) * weight).sum(axis=-1).astype(np.uint16)
+    out = np.empty((words.shape[0], RING), dtype=np.uint16)
+    for i in range(0, words.shape[0], chunk):
+        bitstream = _ring_bits(words[i:i + chunk], bits)
+        out[i:i + chunk] = (bitstream[:, pos].astype(np.uint32) * weight).sum(axis=-1).astype(np.uint16)
+    return out
 
 
 def pack(states: np.ndarray, bits: int) -> np.ndarray:
