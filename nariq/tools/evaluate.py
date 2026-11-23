@@ -48,6 +48,23 @@ def dense(gguf: Path, out: Path) -> None:
                  "--threads", 8], log=out.with_suffix(".decode.log"))
 
 
+def parameters(gguf: Path) -> int:
+    """The model's weight count, from the GGUF's own tensor shapes (a coded tensor is [K, N])."""
+    import os
+    import sys as _sys
+    gguf_py = Path(os.environ.get("NARIQ_GGUF_PY", "/mnt/ssd/git/nari-llama.cpp/gguf-py"))
+    if gguf_py.exists() and str(gguf_py) not in _sys.path:
+        _sys.path.insert(0, str(gguf_py))
+    import gguf as G
+    total = 0
+    for t in G.GGUFReader(gguf).tensors:
+        n = 1
+        for d in t.shape:
+            n *= int(d)
+        total += n
+    return total
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -66,6 +83,8 @@ def main(argv=None):
     report: dict = {"export": str(args.export), "gguf": str(args.gguf)}
     convert(args.export, args.gguf)
     report["bytes"] = args.gguf.stat().st_size
+    report["parameters"] = parameters(args.gguf)
+    report["bits_per_weight"] = 8.0 * report["bytes"] / max(report["parameters"], 1)
 
     if not args.skip_dense:
         densefile = args.gguf.with_name(args.gguf.stem + "-dense.gguf")
