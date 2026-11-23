@@ -26,7 +26,6 @@ def load_index(d: Path) -> dict:
 
 
 def main(argv=None):
-    import torch
     from safetensors import safe_open
     from safetensors.torch import save_file
 

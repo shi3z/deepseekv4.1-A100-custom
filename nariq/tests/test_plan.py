@@ -5,7 +5,6 @@ definitions: an allocation must meet its budget and order modules the way the ob
 weighting must be the one the algebra calls for.
 """
 
-import json
 import sys
 import unittest
 from pathlib import Path
