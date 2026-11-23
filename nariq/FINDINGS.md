@@ -163,3 +163,34 @@ At a 3.0 bpw target it chooses, without being told anything about the architectu
 `gate_proj`, and 2 for `down_proj` and `out_proj`.  The published file's own allocation is 5 bits for
 `ssm_alpha`/`ssm_beta`, mostly 5 for `attn_v`/`attn_k`, and 2-3 across the FFN -- the same shape,
 arrived at independently.
+
+## 10. The calibration weighting is a measured loss, not a gain
+
+Three whole-model runs plus one graft, all Qwen3.8-27B, all wikitext-2 (ctx 2048, 32 chunks).  The
+graft (`nariq/tools/graft.py`) is run A's blocks with run B's coded head, so each row differs from its
+neighbour in exactly one thing:
+
+| configuration | bits/weight | PPL | what it isolates |
+| --- | ---: | --- | --- |
+| A: uniform 3-bit blocks, BF16 head | 3.585 | 6.3686 | - |
+| graft: A's blocks + a 3-bit coded head | 2.970 | 6.4448 | coding the head: **+0.076 PPL for -0.615 bpw** |
+| B: + diagonal-Hessian `pre` weighting and a post refit | 2.970 | 6.4977 | the weighting: **+0.053 PPL at the same size** |
+| published NariQ 3.0bpw | 3.012 | 6.3523 | |
+
+So coding the head is a good trade, and **the diagonal-Hessian weighting through `pre` costs real
+quality even though it improves the quantity it optimises**: per module it cut the
+activation-weighted error by 10-60% (section 9's sweep), and end to end that bought nothing and lost
+0.05 PPL.  Two reasons it can go that way, and they point the same direction:
+
+* the diagonal is not the Hessian.  `tr(dW H dW^T)` with the off-diagonal terms kept is what LDLQ /
+  GPTQ-style sequential quantization minimises, and exllamav3 does exactly that; a per-column rescale
+  can only match the diagonal, and any error it leaves correlated across columns is invisible to it.
+* scaling columns before the Hadamard *reduces* incoherence, which is the property the trellis needs.
+  A column scaled 16x is a structure in the rotated matrix, and the Viterbi has to spend bits on it:
+  the Frobenius error rose from 0.132 to 0.137-0.166 across modules, which is the price being paid.
+
+The reference's own `|pre|` is flat to +-2.5% and uncorrelated with anything we could measure
+(section 6).  On this evidence that is not an oversight.  The weighting stays available behind
+`--imatrix` because the mechanism is right and the proxy may be worth it on other objectives, but it
+is not a default, and the honest next step is a full-Hessian sequential quantizer rather than a better
+exponent.
