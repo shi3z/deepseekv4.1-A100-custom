@@ -235,6 +235,10 @@ is the one thing the reference does that mattered, and it is a property of the v
 distribution rather than of the weights -- which is why no amount of per-module work on the blocks
 found it.
 
+It runs: on one A100, `llama-simple -ngl 99` decodes 64 tokens at **40.9 tok/s** from the 2.943 bpw
+file, and the prompt "The three laws of robotics are:" produces Asimov's three laws verbatim.  On the
+CPU build the same file runs at 0.41 tok/s (the coded embedding is a CPU path by design).
+
 Where that leaves the comparison:
 
 | model | bits/weight | PPL | mean KL vs BF16 | top-1 |
