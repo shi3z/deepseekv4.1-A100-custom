@@ -63,21 +63,29 @@ def perplexity(model: Path, text: Path, ngl: int, ctx: int, chunks: int, threads
 
 
 def capture(model: Path, prefix: Path, prompt: str, ngl: int, ubatch: int, predict: int,
-            threads: int) -> Path:
+            threads: int, force: Path | None = None) -> Path:
+    """Capture complete FP32 logits.  `force` teacher-forces the reference's own generated tokens,
+    which two different models need: compare_logits requires the same token sequence, and a quantized
+    model left to sample greedily will diverge from the BF16 one within a few tokens."""
     binary = BUILD / "bin" / "test-trellis-model"
     if not binary.exists():
         raise SystemExit(f"{binary} is missing: build the target test-trellis-model")
-    run([binary, "--model", model, "--output", prefix, "--prompt", prompt, "--gpu-layers", ngl,
-         "--ubatch", ubatch, "--predict", predict, "--threads", threads],
-        log=Path(str(prefix) + ".capture.log"))
+    cmd = [binary, "--model", model, "--output", prefix, "--prompt", prompt, "--gpu-layers", ngl,
+           "--ubatch", ubatch, "--predict", predict, "--threads", threads]
+    if force is not None:
+        cmd += ["--force", str(force) + ".json"]
+    run(cmd, log=Path(str(prefix) + ".capture.log"))
     return prefix
 
 
 def kl(reference: Path, candidate: Path, work: Path, prompt: str, ngl: int, ubatch: int, predict: int,
-       threads: int, max_kl: float, min_top1: float) -> dict:
+       threads: int, max_kl: float, min_top1: float, ngl_ref: int | None = None) -> dict:
+    """`ngl_ref` offloads the reference differently -- a 51 GiB BF16 model does not fit one A100, and
+    the capture is only a few dozen forward passes, so 0 (all CPU) is fine for it."""
     work.mkdir(parents=True, exist_ok=True)
-    a = capture(reference, work / "reference", prompt, ngl, ubatch, predict, threads)
-    b = capture(candidate, work / "candidate", prompt, ngl, ubatch, predict, threads)
+    a = capture(reference, work / "reference", prompt, ngl if ngl_ref is None else ngl_ref,
+                ubatch, predict, threads)
+    b = capture(candidate, work / "candidate", prompt, ngl, ubatch, predict, threads, force=a)
     out = work / "compare.json"
     run([sys.executable, FORK / "nariq" / "compare_logits.py", a, b, "--max-kl", max_kl,
          "--min-top1", min_top1, "--output", out])
@@ -107,18 +115,19 @@ def main(argv=None):
     q.add_argument("--work", type=Path, default=Path("/mnt/ssd/nariq-work/kl"))
     q.add_argument("--prompt", default=PROMPT)
     q.add_argument("--ngl", type=int, default=99)
-    q.add_argument("--ubatch", type=int, default=512)
+    q.add_argument("--ubatch", type=int, default=32)      # test-trellis-model bounds: 1..32
     q.add_argument("--predict", type=int, default=32)
-    q.add_argument("--threads", type=int, default=16)
+    q.add_argument("--threads", type=int, default=8)       # ... and 1..12 threads
     q.add_argument("--max-kl", type=float, default=1e-3)
     q.add_argument("--min-top1", type=float, default=0.98)
+    q.add_argument("--ngl-ref", type=int, default=None, help="--gpu-layers for the reference capture")
 
     args = ap.parse_args(argv)
     if args.cmd == "ppl":
         perplexity(args.model, args.text, args.ngl, args.ctx, args.chunks, args.threads, args.out)
     else:
         kl(args.reference, args.candidate, args.work, args.prompt, args.ngl, args.ubatch,
-           args.predict, args.threads, args.max_kl, args.min_top1)
+           args.predict, args.threads, args.max_kl, args.min_top1, args.ngl_ref)
 
 
 if __name__ == "__main__":

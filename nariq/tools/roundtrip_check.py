@@ -71,14 +71,26 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("export", type=Path)
     ap.add_argument("coded", type=Path)
-    ap.add_argument("dense", type=Path)
+    ap.add_argument("dense", type=Path, nargs="?", default=None,
+                    help="a dense decode from the fork's decode_reference.py; omit with --oracle")
+    ap.add_argument("--oracle", action="store_true",
+                    help="decode the coded GGUF in-process with the fork's ggml_trellis_dequantize "
+                         "instead of reading a dense file (no 55 GiB intermediate for a 27B model)")
     ap.add_argument("--modules", type=int, default=0, help="check only this many (0 = all)")
     args = ap.parse_args(argv)
 
     index = json.loads((args.export / "model.safetensors.index.json").read_text())["weight_map"]
     records = json.loads((args.export / "config.json").read_text())["quantization_config"]["modules"]
     coded = {t.name: t for t in gguf.GGUFReader(args.coded).tensors}
-    dense = {t.name: t for t in gguf.GGUFReader(args.dense).tensors}
+    if args.oracle:
+        from nariq.oracle import Oracle
+        from nariq import format as F
+        oracle, fields = Oracle(), gguf.GGUFReader(args.coded).fields
+        dense = None
+    else:
+        if args.dense is None:
+            raise SystemExit("give a dense GGUF or pass --oracle")
+        dense = {t.name: t for t in gguf.GGUFReader(args.dense).tensors}
     trl = {getattr(gguf.GGMLQuantizationType, f"TRL{i}") for i in range(1, 7)}
     names = [n for n, t in coded.items() if t.tensor_type in trl]
     if args.modules:
@@ -97,14 +109,28 @@ def main(argv=None):
             w = w[np.asarray(pout.data, dtype=np.int64)]
         if pin is not None:
             w = w[:, np.argsort(np.asarray(pin.data, dtype=np.int64))]
-        want = dense[name].data.view(np.uint16)
-        got = gguf.quants.quantize(np.ascontiguousarray(w),
-                                   gguf.GGMLQuantizationType.BF16).view(np.uint16).reshape(want.shape)
-        ok = np.array_equal(got, want)
+        if dense is not None:
+            want = dense[name].data.view(np.uint16)
+            got = gguf.quants.quantize(np.ascontiguousarray(w),
+                                       gguf.GGMLQuantizationType.BF16).view(np.uint16).reshape(want.shape)
+            ok = np.array_equal(got, want)
+        else:
+            t = coded[name]
+            k, n = (int(x) for x in t.shape)
+            bits = int(t.tensor_type) - int(gguf.GGMLQuantizationType.TRL1) + 1
+            desc = np.asarray(fields["trellis.desc." + base].contents(), dtype=np.int32)
+            side = {s_: coded.get(f"{base}.trellis_{s_}") for s_ in
+                    ("s16", "pre", "post", "pin", "pout")}
+            want = oracle.dequantize(t.data, k, n, bits, side["s16"].data, side["pre"].data,
+                                     side["post"].data, desc,
+                                     None if side["pin"] is None else side["pin"].data,
+                                     None if side["pout"] is None else side["pout"].data)
+            ok = np.array_equal(want, w)         # both are f32 from the same code path
         bad += not ok
         print(f"{name:<34} {key:<36} pout={'y' if pout is not None else 'n'} "
               f"pin={'y' if pin is not None else 'n'}  {'match' if ok else 'MISMATCH'}")
-    print(f"\n{len(names) - bad}/{len(names)} coded tensors decode to our own reconstruction in bf16")
+    how = "exactly (f32)" if args.oracle else "in bf16"
+    print(f"\n{len(names) - bad}/{len(names)} coded tensors decode to our own reconstruction {how}")
     return 1 if bad else 0
 
 

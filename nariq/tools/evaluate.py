@@ -59,6 +59,8 @@ def main(argv=None):
     ap.add_argument("--chunks", type=int, default=32)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--skip-dense", action="store_true")
+    ap.add_argument("--ngl-ref", type=int, default=0,
+                    help="--gpu-layers for the BF16 reference capture (it does not fit one GPU)")
     args = ap.parse_args(argv)
 
     report: dict = {"export": str(args.export), "gguf": str(args.gguf)}
@@ -73,14 +75,15 @@ def main(argv=None):
         report["roundtrip"] = out.strip().splitlines()[-1]
         report["runtime_kl"] = measure.kl(densefile, args.gguf,
                                           args.gguf.with_name(args.gguf.stem + "-klrt"), measure.PROMPT,
-                                          args.ngl, 512, 32, args.threads, 1e-3, 0.98)
+                                          args.ngl, 32, 32, min(args.threads, 12), 1e-3, 0.98)
 
     report["ppl"] = measure.perplexity(args.gguf, measure.WIKITEXT, args.ngl, 2048, args.chunks,
                                        args.threads, args.gguf.with_suffix(".ppl.json"))
     if args.reference:
         report["quality_kl"] = measure.kl(args.reference, args.gguf,
                                           args.gguf.with_name(args.gguf.stem + "-klq"), measure.PROMPT,
-                                          args.ngl, 512, 32, args.threads, 1.0, 0.0)
+                                          args.ngl, 32, 32, min(args.threads, 12), 1.0, 0.0,
+                                          ngl_ref=args.ngl_ref)
     path = args.gguf.with_suffix(".report.json")
     path.write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))

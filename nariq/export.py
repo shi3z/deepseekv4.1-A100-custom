@@ -241,12 +241,22 @@ def main(argv=None):
                         "activation power, through the format's own `pre` scales")
     p.add_argument("--refit", default="none", choices=("none", "post", "su", "both"),
                    help="least-squares scale fine-tuning after the Viterbi")
+    p.add_argument("--plan", type=Path, default=None,
+                   help="a bit allocation from nariq.tools.bit_plan: {\"modules\": {key: {\"bits\": n}}}")
     p.add_argument("--verify", default="sample", choices=("none", "sample", "full"))
     p.add_argument("--shard-gib", type=float, default=4.0)
     args = p.parse_args(argv)
     config = json.loads((args.src / "config.json").read_text())
     plan = plan_for(config, bits=args.bits, embed_bits=args.embed_bits, blocks=args.blocks,
                     head_bits=args.head_bits)
+    if args.plan:
+        chosen = json.loads(args.plan.read_text())["modules"]
+        missing = set(plan.modules) ^ set(chosen)
+        if missing:
+            raise SystemExit(f"the plan covers different modules, e.g. {sorted(missing)[:3]}")
+        for key, rec in chosen.items():
+            plan.modules[key] = {**plan.modules[key], **rec}
+        plan.note = f"allocated from {args.plan}"
     quantize_checkpoint(args.src, args.dst, plan, device=args.device, seed=args.seed, fill=args.fill,
                         verify=args.verify, shard_bytes=int(args.shard_gib * (1 << 30)),
                         imatrix=args.imatrix, refit=args.refit)

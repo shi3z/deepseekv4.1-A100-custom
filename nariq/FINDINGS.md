@@ -125,3 +125,41 @@ would look like, but no per-column norm we computed matches it.
 The fork's own `nariq/cuda-qualification.md` makes the same point this file's section 4 does, about its
 own KL numbers: "References come from `nariq/decode_reference.py`; this is a same-weight runtime check on
 a short sample, not a quality measurement."
+
+## 8. The first whole-model artefact, measured
+
+Qwen3.8-27B (26.889 G parameters: 64 blocks, 48 of them linear-attention, plus a 248,320-token
+embedding and an untied head).  One A100, 48.9 minutes for 497 coded modules; every module's packed
+bytes were sampled and decoded back to the grid the Viterbi chose.
+
+| model | bytes | bits/weight | wikitext-2 PPL (ctx 2048, 32 chunks) | mean KL vs BF16 | top-1 |
+| --- | ---: | ---: | --- | ---: | ---: |
+| BF16 | 53,808,276,736 | 16 | **6.1963 +- 0.0831** | - | - |
+| published NariQ 3.0bpw | 10,123,626,592 | 3.012 | **6.3523 +- 0.0835** | 0.1089 | 86.2% |
+| ours, uniform 3-bit + 2-bit embedding + BF16 head | 12,048,789,056 | 3.585 | **6.3686 +- 0.0861** | 0.0681 | 90.8% |
+
+Read that carefully.  Our first file is *larger* (3.59 against 3.01 bits per weight, because its head is
+still BF16) and lands a hair behind on perplexity, while being closer on the KL sample.  The KL is 65
+rows from one prompt and the perplexity is 65,536 tokens, so the perplexity is the number to trust:
+**a uniform bitrate at 3.59 bpw does not beat the reference's mixed 2-6 bit allocation at 3.01 bpw.**
+That is the gap per-module allocation and a coded head exist to close, and the reason this file is a
+checkpoint in the work rather than a result about NariQ quality.
+
+The KL protocol is the fork's own `test-trellis-model` + `compare_logits.py`, with the candidate
+teacher-forced on the reference's tokens (two different models diverge within a few tokens otherwise,
+and `compare_logits` requires the same sequence).  The BF16 reference does not fit one A100, so its
+capture runs on the CPU; the comparison is of logits, not of devices.
+
+## 9. Per-module bit allocation
+
+The loss a module causes is `e_m^2 S_m` with `e_m` its activation-weighted relative error and
+`S_m = sum_j h_j ||W_m[:,j]||^2` its weighted energy, and a trellis halves `e` per bit, so minimising
+`sum_m e_m(b_m)^2 S_m` under a byte budget is a water-filling: give the next bit to whichever module
+buys the most loss per byte.  `nariq/tools/bit_plan.py` does that from one uniform run's errors plus the
+checkpoint and the imatrix.
+
+At a 3.0 bpw target it chooses, without being told anything about the architecture: 4-6 bits for the
+48x5120 DeltaNet gates (tiny matrices, so protection is nearly free), a median of 4 for `v_proj`, 3 for
+`gate_proj`, and 2 for `down_proj` and `out_proj`.  The published file's own allocation is 5 bits for
+`ssm_alpha`/`ssm_beta`, mostly 5 for `attn_v`/`attn_k`, and 2-3 across the FFN -- the same shape,
+arrived at independently.
