@@ -19,12 +19,13 @@ perplexity and KL, not by its resemblance to the reference.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
 
-GGUF_PY = Path("/mnt/ssd/git/nari-llama.cpp/gguf-py")
+GGUF_PY = Path(os.environ.get("NARIQ_GGUF_PY", "/mnt/ssd/git/nari-llama.cpp/gguf-py"))
 
 # HF leaf -> the GGUF tensors whose input is the same activation, best first.  The Qwen3.5 conversion
 # merges some linears (attn_qkv_gate, ssm_beta_alpha_cat), and a merged tensor's input is shared by

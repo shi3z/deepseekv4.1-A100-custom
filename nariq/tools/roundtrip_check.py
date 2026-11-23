@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-GGUF_PY = Path("/mnt/ssd/git/nari-llama.cpp/gguf-py")
+GGUF_PY = Path(os.environ.get("NARIQ_GGUF_PY", "/mnt/ssd/git/nari-llama.cpp/gguf-py"))
 if GGUF_PY.exists():
     sys.path.insert(0, str(GGUF_PY))
 
