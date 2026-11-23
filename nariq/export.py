@@ -127,11 +127,12 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
                         verify: str = "sample", log=print, keep: tuple[str, ...] = ("language_model", "lm_head"),
                         config_patch: dict | None = None, imatrix: str | Path | None = None,
                         refit: str = "none", head_bands: int = 0, head_band_bits: str = "6,4,3,2",
-                        vocab_order: str | Path | None = None) -> dict:
+                        vocab_order: str | Path | None = None, only_head: bool = False) -> dict:
     """Write a native_trellis export of `src` into `dst`.  Returns the run's statistics.
 
     `keep`: tensors whose name contains none of these substrings are dropped (the vision tower and the
-    MTP block are not part of a NariQ text export).
+    MTP block are not part of a NariQ text export).  `only_head` writes nothing but the head, for
+    grafting one onto an existing run (`nariq.tools.graft`).
     """
     import torch
     from safetensors import safe_open
@@ -155,6 +156,11 @@ def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: st
         if vocab_order is None:
             raise ValueError("a banded head needs --vocab-order (nariq.tools.vocab_order)")
         names = [n for n in names if n != head_name]     # the bands replace it
+    if only_head:
+        if not head_bands:
+            raise ValueError("--only-head is for a banded head; pass --head-bands too")
+        names = []
+        plan.modules.clear()
     stats = {"modules": 0, "coded_bytes": 0, "plain_bytes": 0, "errors": {}, "started": time.time()}
 
     # Shards are written as they fill, so a 27B run never holds the whole output in RAM; the HF
@@ -309,6 +315,8 @@ def main(argv=None):
                    help="code lm_head as this many frequency bands (the published file uses 16)")
     p.add_argument("--head-band-bits", default="6,4,3,2",
                    help="bits per band, the last value repeating")
+    p.add_argument("--only-head", action="store_true",
+                   help="quantize nothing but the banded head, to graft onto an existing export")
     p.add_argument("--vocab-order", type=Path, default=None,
                    help="token ids in frequency order (nariq.tools.vocab_order)")
     p.add_argument("--plan", type=Path, default=None,
@@ -330,7 +338,8 @@ def main(argv=None):
     quantize_checkpoint(args.src, args.dst, plan, device=args.device, seed=args.seed, fill=args.fill,
                         verify=args.verify, shard_bytes=int(args.shard_gib * (1 << 30)),
                         imatrix=args.imatrix, refit=args.refit, head_bands=args.head_bands,
-                        head_band_bits=args.head_band_bits, vocab_order=args.vocab_order)
+                        head_band_bits=args.head_band_bits, vocab_order=args.vocab_order,
+                        only_head=args.only_head)
 
 
 if __name__ == "__main__":

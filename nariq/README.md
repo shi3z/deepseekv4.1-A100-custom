@@ -74,9 +74,17 @@ Qwen3.8-27B, 26.889 G parameters, wikitext-2 (ctx 2048, 32 chunks) through the f
 | model | bits/weight | PPL | mean KL vs BF16 | top-1 |
 | --- | ---: | --- | ---: | ---: |
 | BF16 | 16 | 6.1963 +- 0.0831 | - | - |
-| published NariQ 3.0bpw | 3.012 | 6.3523 +- 0.0835 | 0.1089 | 86.2% |
-| ours, uniform 3-bit, BF16 head | 3.585 | 6.3686 +- 0.0861 | 0.0681 | 90.8% |
+| published NariQ 3.0bpw | 3.010 | 6.3523 +- 0.0835 | 0.1089 | 86.2% |
+| **ours: 3-bit blocks, 2-bit embedding, 16-band head** | **2.943** | **6.3774 +- 0.0863** | 0.0839 | 87.7% |
+| ours + diagonal-Hessian weighting | 2.969 | 6.4977 +- 0.0867 | 0.0880 | 92.3% |
+| ours + weighting + per-module allocation | 2.985 | 6.5253 +- 0.0854 | - | - |
 
-**This is bitstream compatibility plus a measured starting point, not a reproduction of NariQ's
-quality.**  A uniform bitrate at 3.59 bits per weight does not beat the reference's mixed 2-6 bit
-allocation at 3.01, and no claim here rests on the files being readable by the same runtime.
+0.025 perplexity behind the reference at 0.067 fewer bits per weight.  The two things that did *not*
+help are as informative as the one that did: a diagonal-Hessian weighting folded into `pre` improves
+the activation-weighted error it optimises by 10-60% per module and costs 0.05 perplexity, and an
+allocation driven by the same statistic costs another 0.03.  The frequency-banded head is what closed
+most of the gap (FINDINGS.md sections 10 and 11).
+
+**This is bitstream compatibility plus measurements, not a reproduction of NariQ's quality.**  Nothing
+here rests on the files being readable by the same runtime, and the remaining gap to the reference is
+real and unexplained by anything tried so far.

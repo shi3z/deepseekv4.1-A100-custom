@@ -217,6 +217,41 @@ The reference's own `|pre|` is flat to +-2.5% and uncorrelated with anything we 
 is not a default, and the honest next step is a full-Hessian sequential quantizer rather than a better
 exponent.
 
+## 11. What closed the gap: the frequency-banded head
+
+The published file bands its output head by token frequency and gives the first band 6 bits, then 4,
+then 3, then 2 for the rest.  Quantizing only that head and grafting it onto run A's blocks isolates
+what the banding is worth, against the same blocks with a uniform 3-bit head:
+
+| head | bits/weight | PPL | head cost vs BF16 head |
+| --- | ---: | --- | --- |
+| BF16 (run A) | 3.583 | 6.3686 | - |
+| uniform 3-bit | 2.969 | 6.4448 | +0.0762 |
+| **16 bands, 6/4/3/2** | **2.943** | **6.3774** | **+0.0088** |
+
+The banded head is both *smaller* and nine times cheaper in perplexity: 0.36 GiB against 0.44, because
+twelve of its sixteen bands are 2-bit, and the tokens the model actually emits keep 6 and 4 bits.  This
+is the one thing the reference does that mattered, and it is a property of the vocabulary's frequency
+distribution rather than of the weights -- which is why no amount of per-module work on the blocks
+found it.
+
+Where that leaves the comparison:
+
+| model | bits/weight | PPL | mean KL vs BF16 | top-1 |
+| --- | ---: | --- | ---: | ---: |
+| BF16 | 16 | 6.1963 +- 0.0831 | - | - |
+| published NariQ 3.0bpw | 3.010 | 6.3523 +- 0.0835 | 0.1089 | 86.2% |
+| **ours: uniform 3-bit blocks, 2-bit embedding, 16-band head** | **2.943** | **6.3774 +- 0.0863** | 0.0839 | 87.7% |
+| ours + diagonal-Hessian weighting (run B) | 2.969 | 6.4977 +- 0.0867 | 0.0880 | 92.3% |
+| ours + weighting + allocation (run C) | 2.985 | 6.5253 +- 0.0854 | - | - |
+
+0.025 perplexity behind the reference at 0.067 fewer bits per weight, with a uniform bitrate over the
+blocks.  The reference's remaining advantage is its per-module allocation, and ours made things worse
+because it was driven by the same diagonal activation statistic that section 10 shows to be a poor
+guide here -- it spends bits where that proxy says, and the proxy disagrees with perplexity.  The next
+thing to build is therefore not a better allocator but a better sensitivity signal: a full-Hessian
+sequential quantizer (LDLQ, as exllamav3 does), whose own error estimate can then drive the allocation.
+
 ## Appendix: the artefacts and the commands that made them
 
 Everything lives on /mnt/ssd (the root filesystem on this box has ~1 GiB free).  Clones:
