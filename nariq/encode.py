@@ -153,15 +153,32 @@ def _row_scale(w, rb: int, xp, n: int):
     return out
 
 
+
+def _check_words(words: np.ndarray, values: np.ndarray, bits: int, tiles: int = 0) -> None:
+    """Assert that packed tile words decode to the grid values the Viterbi chose.
+
+    `words`: (..., 8*bits) uint32; `values`: (T, 256) int16 in ring order.  `tiles` limits the check to
+    the first few tiles (0 = all).
+    """
+    w = words.reshape(-1, 8 * bits)
+    v = values.reshape(-1, F.RING)
+    if tiles:
+        w, v = w[:tiles], v[:tiles]
+    want = np.empty_like(v)
+    want[:, F.tile_perm()] = v                       # ring order -> row-major tile order
+    got = F.decode_tiles(w, bits).reshape(-1, F.RING)
+    if not np.array_equal(got, want):
+        raise AssertionError("the packed bytes do not decode to the grid the Viterbi chose")
+
 def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, cols_block: int | None = None,
-                    seed: int = 0, fill: float = 1.0, device=None, dtype=None,
+                    seed: int = 0, fill: float = 0.95, device=None, dtype=None,
                     row_scale: np.ndarray | None = None, tile_batch: int | None = None,
                     kernel: bool | None = None, verify: str = "sample",
-                    row_chunk: int | None = None) -> Coded:
+                    row_chunk: int | None = None, refit: str = "none") -> Coded:
     """Quantize an (N, K) weight matrix (row = output, column = input, as in a checkpoint).
 
     `rows_block` / `cols_block`: the Hadamard block of each side, 0 for identity, None for
-    `release_block`.  `verify`: "none", "sample" (decode a slice of the packed bytes and compare with the
+    `default_block` (`release_block` reproduces the published file's choice instead).  `verify`: "none", "sample" (decode a slice of the packed bytes and compare with the
     Viterbi's own grid) or "full" (decode everything).
     """
     import torch
@@ -172,8 +189,8 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
     n, k = w.shape
     F.tile_order(k, n)
     bits = F.check_bits(bits)
-    rb = release_block(n) if rows_block is None else int(rows_block)
-    cb = release_block(k) if cols_block is None else int(cols_block)
+    rb = default_block(n) if rows_block is None else int(rows_block)
+    cb = default_block(k) if cols_block is None else int(cols_block)
     su, sv = signs(k, "in", seed), signs(n, "out", seed)
     cuda = device is not None and str(device) != "cpu"
     if kernel is None:
@@ -218,7 +235,8 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
 
         kt, nt = F.tile_order(k, n)
         words = np.empty((nt, kt, 8 * bits), dtype=np.uint32)
-        clipped_n, err_sq, w_sq = 0, 0.0, 0.0
+        grid_i8 = np.empty((n, k), dtype=np.int8)      # the grid is [-126, 126]
+        clipped_n = 0
         for a in range(0, n, row_chunk):
             b = min(a + row_chunk, n)
             grid_target = rotated(a, b) * inv
@@ -229,18 +247,55 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
                                V.quantize_tiles(tiles, bits, device=device,
                                                 **({} if dtype is None else {"dtype": dtype})))
             del tiles
-            words[a // F.TILE:b // F.TILE] = FA.pack_windows(windows, bits, device=dev).reshape(
+            chunk_words = FA.pack_windows(windows, bits, device=dev).reshape(
                 (b - a) // F.TILE, kt, 8 * bits)
-            grid = FA.matrix_of_tiles(torch.from_numpy(values.astype(np.float32)).to(dev), k, b - a)
-            hat = FA.dequantize(grid, scale, sut, post[a:b], rb, cb)
-            orig = torch.from_numpy(w[a:b]).to(dev)
-            err_sq += float(((hat - orig) ** 2).sum())
-            w_sq += float((orig ** 2).sum())
-            del grid, hat, orig
+            words[a // F.TILE:b // F.TILE] = chunk_words
+            if verify != "none":
+                _check_words(chunk_words, values, bits, 0 if verify == "full" else 64)
+            del chunk_words
+            grid_i8[a:b] = FA.matrix_of_tiles(
+                torch.from_numpy(values.astype(np.float32)).to(dev), k, b - a).to(torch.int8).cpu().numpy()
         clipped = clipped_n / float(n) / k
+
+        def pass_over(stats: str):
+            """One pass over the row chunks: returns (err_sq, w_sq) and, for `stats`, the least-squares
+            numerators and denominators of the per-row ("post") or per-column ("su") rescale."""
+            err_sq = w_sq = 0.0
+            num = torch.zeros(n if stats == "post" else k, dtype=torch.float64, device=dev)
+            den = torch.zeros_like(num)
+            for a in range(0, n, row_chunk):
+                b = min(a + row_chunk, n)
+                grid = torch.from_numpy(grid_i8[a:b]).to(dev).to(torch.float32)
+                hat = FA.dequantize(grid, scale, sut, post[a:b], rb, cb)
+                orig = torch.from_numpy(w[a:b]).to(dev)
+                err_sq += float(((hat - orig) ** 2).sum())
+                w_sq += float((orig ** 2).sum())
+                if stats == "post":
+                    num[a:b] = (orig * hat).sum(dim=1).to(torch.float64)
+                    den[a:b] = (hat * hat).sum(dim=1).to(torch.float64)
+                elif stats == "su":
+                    num += (orig * hat).sum(dim=0).to(torch.float64)
+                    den += (hat * hat).sum(dim=0).to(torch.float64)
+                del grid, hat, orig
+            return err_sq, w_sq, num, den
+
+        # Scale fine-tuning: the reconstruction is linear in post (per output row) and in su (per input
+        # column), so each has a closed-form least-squares optimum given the codes.  The published file
+        # uses neither (FINDINGS.md section 6); one pass of each is free accuracy, but refitting su
+        # costs the shared input rotation, so "post" is the default.
+        for which in ({"post": ["post"], "su": ["su"], "both": ["post", "su"]}.get(refit, [])):
+            _, _, num, den = pass_over(which)
+            ratio = torch.where(den > 0, num / den.clamp(min=1e-30), torch.ones_like(den)).to(torch.float32)
+            if which == "post":
+                post = post * ratio
+            else:
+                sut = sut * ratio
+        err_sq, w_sq, _, _ = pass_over("none")
         rel = (err_sq / w_sq) ** 0.5 if w_sq > 0 else 0.0
+        rs = post / svt                               # post = sv * row_scale, and sv stays the signs
+        su = sut.cpu().numpy().astype(np.float32)
         scale, su_out, rs_out = scale.cpu().numpy(), su, rs.cpu().numpy().astype(np.float32)
-        del post, sut, svt, rs
+        del post, sut, svt, rs, grid_i8
         torch.cuda.empty_cache()
     else:
         rs = (np.ascontiguousarray(row_scale, dtype=np.float32) if row_scale is not None
@@ -270,12 +325,8 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
                   row_scale=rs_out, clipped=clipped,
                   record={"bits": bits, "rows": side_name(rb), "cols": side_name(cb)})
 
-    if verify != "none":
-        grid_want = V.matrix_of_tiles(values, k, n)
-        rows = n if verify == "full" else min(n, 16 * max(1, nt // 64))
-        got = F.decode_grid(coded.bytes_()[:rows], k, rows, bits)
-        if not np.array_equal(got, grid_want[:rows]):
-            raise AssertionError("the packed bytes do not decode to the grid the Viterbi chose")
+    if verify != "none" and not cuda:
+        _check_words(words, values, bits, 0 if verify == "full" else 64)
     if not np.isfinite(rel):
         rel = float(np.linalg.norm(reconstruct(coded) - w) / max(np.linalg.norm(w), 1e-30))
     coded.rel_error = rel

@@ -128,12 +128,17 @@ class TestEncodeMatrix(unittest.TestCase):
     def test_block_scale_targets_the_grid_std(self):
         rng = np.random.default_rng(13)
         w = rng.normal(0, 0.02, size=(64, 64)).astype(np.float32)
-        coded = E.quantize_matrix(w, 3, device="cpu", rows_block=64, cols_block=64)
+        coded = E.quantize_matrix(w, 3, device="cpu", rows_block=64, cols_block=64, fill=1.0)
         target = E.rotate(w / coded.post[:, None] / coded.su[None, :],
                           coded.rows_block, coded.cols_block)
         grid_target = target / np.repeat(coded.block_scale.astype(np.float32), 16)[None, :]
         std = grid_target.reshape(64, 4, 16).std(axis=(0, 2))
         np.testing.assert_allclose(std, F.GRID_STD, rtol=0.05)
+        # fill scales the target: at 0.8 the block's target sits at 80% of the grid's std
+        c8 = E.quantize_matrix(w, 3, device="cpu", rows_block=64, cols_block=64, fill=0.8)
+        np.testing.assert_allclose(c8.block_scale.astype(np.float32),
+                                   coded.block_scale.astype(np.float32) / 0.8, rtol=0.01)
+        self.assertLessEqual(c8.clipped, coded.clipped)   # a 64x64 Gaussian usually clips nothing
 
     def test_sign_streams_are_prefixes(self):
         """A shorter side's signs are the longer side's first entries, as in the published file."""

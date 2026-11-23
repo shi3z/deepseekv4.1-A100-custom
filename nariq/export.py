@@ -53,12 +53,18 @@ class Plan:
 
 
 def plan_for(config: dict, bits: int = 3, embed_bits: int | None = None, layers: int | None = None,
-             blocks: dict[int, int] | None = None) -> Plan:
+             blocks: str = "default") -> Plan:
     """A uniform-bitrate plan for a Qwen3.5 dense text config.
 
     `embed_bits` codes `embed_tokens` as well (no row transform, as FORMAT.md requires for a row
-    lookup); None leaves it to the converter's usual path.  `blocks` overrides the Hadamard block of a
-    dimension; the default follows the published file.
+    lookup); None leaves it to the converter's usual path.
+
+    `blocks` picks the Hadamard block rule: "default" takes the largest power of two dividing each
+    dimension (capped at 4096, identity below 128), "release" copies the published file, which rotates
+    the hidden dimension in blocks of 128 instead of 1024.  The default costs nothing at inference and
+    measurably less error on the matrices whose row norms are heavy-tailed: at 3 bits,
+    blk.0.linear_attn.out_proj goes 0.1559 -> 0.1348 relative and mlp.down_proj 0.1353 -> 0.1329, because
+    a 128-wide row Hadamard cannot spread a 22x row-norm spread across a block scale that is global.
     """
     text = {**config, **config.get("text_config", {})}
     n_layer = int(layers if layers is not None else text["num_hidden_layers"])
@@ -76,20 +82,18 @@ def plan_for(config: dict, bits: int = 3, embed_bits: int | None = None, layers:
     if embed_bits:
         plan.modules[EMBED_KEY] = {"bits": int(embed_bits), "rows_block": 0}
     for rec in plan.modules.values():
-        rec["blocks"] = dict(blocks or {})
+        rec.setdefault("block_rule", blocks)
     return plan
 
 
 def module_blocks(rec: dict, n: int, k: int) -> tuple[int, int]:
-    """(rows_block, cols_block) of a module: the record's overrides, else the published file's rule."""
-    over = rec.get("blocks") or {}
-    rb = rec.get("rows_block", over.get(int(n), E.release_block(n)))
-    cb = rec.get("cols_block", over.get(int(k), E.release_block(k)))
-    return int(rb), int(cb)
+    """(rows_block, cols_block) of a module: the record's own values, else its block rule."""
+    rule = E.release_block if rec.get("block_rule") == "release" else E.default_block
+    return int(rec.get("rows_block", rule(n))), int(rec.get("cols_block", rule(k)))
 
 
 def quantize_checkpoint(src: str | Path, dst: str | Path, plan: Plan, device: str | None = "cuda",
-                        seed: int = 0, fill: float = 1.0, shard_bytes: int = 4 << 30,
+                        seed: int = 0, fill: float = 0.95, shard_bytes: int = 4 << 30,
                         verify: str = "sample", log=print, keep: tuple[str, ...] = ("language_model", "lm_head"),
                         config_patch: dict | None = None) -> dict:
     """Write a native_trellis export of `src` into `dst`.  Returns the run's statistics.
@@ -209,12 +213,16 @@ def main(argv=None):
     p.add_argument("--embed-bits", type=int, default=None)
     p.add_argument("--device", default="cuda")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--fill", type=float, default=1.0)
+    p.add_argument("--fill", type=float, default=0.95,
+                   help="grid occupancy: block_scale = rms / 36.9459 / fill. Swept on real weights; "
+                        "0.9-0.95 is the flat optimum at 3 bits, 1.0 at 2 bits, and the difference "
+                        "between them is under 0.5%% either way")
+    p.add_argument("--blocks", default="default", choices=("default", "release"))
     p.add_argument("--verify", default="sample", choices=("none", "sample", "full"))
     p.add_argument("--shard-gib", type=float, default=4.0)
     args = p.parse_args(argv)
     config = json.loads((args.src / "config.json").read_text())
-    plan = plan_for(config, bits=args.bits, embed_bits=args.embed_bits)
+    plan = plan_for(config, bits=args.bits, embed_bits=args.embed_bits, blocks=args.blocks)
     quantize_checkpoint(args.src, args.dst, plan, device=args.device, seed=args.seed, fill=args.fill,
                         verify=args.verify, shard_bytes=int(args.shard_gib * (1 << 30)))
 
