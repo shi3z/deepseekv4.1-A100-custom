@@ -135,6 +135,17 @@ class TestEncodeMatrix(unittest.TestCase):
         std = grid_target.reshape(64, 4, 16).std(axis=(0, 2))
         np.testing.assert_allclose(std, F.GRID_STD, rtol=0.05)
 
+    def test_sign_streams_are_prefixes(self):
+        """A shorter side's signs are the longer side's first entries, as in the published file."""
+        long_in = E.signs(4096, "in")
+        for n in (16, 512, 1024):
+            np.testing.assert_array_equal(E.signs(n, "in"), long_in[:n])
+        self.assertEqual(set(np.unique(long_in)), {-1.0, 1.0})
+        # the two sides are different streams
+        self.assertLess(abs(float((long_in == E.signs(4096, "out")).mean()) - 0.5), 0.05)
+        # and the seed changes them
+        self.assertLess(float((E.signs(4096, "in", seed=1) == long_in).mean()), 0.6)
+
     def test_blocks_match_the_published_file(self):
         """Every dimension of the 3.0bpw release, with its descriptor's block."""
         for n, block in [(10240, 2048), (6144, 2048), (12288, 4096), (17408, 1024), (1024, 1024),

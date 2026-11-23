@@ -103,8 +103,33 @@ def release_block(n: int) -> int:
     return RELEASE_BLOCKS.get(int(n), default_block(int(n)))
 
 
-def signs(n: int, rng: np.random.Generator) -> np.ndarray:
-    return np.where(rng.integers(0, 2, size=n).astype(bool), 1.0, -1.0).astype(np.float32)
+# One sign stream per side, so a shorter side is a prefix of a longer one.  The published file does
+# this: its 5120-entry `trellis_pre` signs are the first 5120 of its 17408-entry ones, identical in
+# every layer, and its `trellis_post` signs are a second stream of the same kind.  A decoder does not
+# care (each tensor carries its own `pre`), but it means the rotated activation `H diag(su) x` is the
+# same for every module that consumes it, which a runtime can compute once per layer.
+SIGN_STREAM = 1 << 20
+
+
+def sign_stream(side: str, seed: int = 0, length: int = SIGN_STREAM) -> np.ndarray:
+    """The global +-1 stream of one side ("in" or "out"), as a deterministic function of `seed`."""
+    if side not in ("in", "out"):
+        raise ValueError(f"side must be 'in' or 'out', got {side!r}")
+    rng = np.random.default_rng([seed, 0 if side == "in" else 1])
+    return np.where(rng.integers(0, 2, size=length).astype(bool), 1.0, -1.0).astype(np.float32)
+
+
+_STREAMS: dict[tuple[str, int], np.ndarray] = {}
+
+
+def signs(n: int, side: str, seed: int = 0) -> np.ndarray:
+    """The first n entries of a side's sign stream."""
+    if n > SIGN_STREAM:
+        raise ValueError(f"the sign stream holds {SIGN_STREAM} entries, {n} requested")
+    key = (side, int(seed))
+    if key not in _STREAMS:
+        _STREAMS[key] = sign_stream(side, seed)
+    return _STREAMS[key][:n].copy()
 
 
 def rotate(w: np.ndarray, rows_block: int, cols_block: int) -> np.ndarray:
@@ -131,7 +156,8 @@ def _row_scale(w, rb: int, xp, n: int):
 def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, cols_block: int | None = None,
                     seed: int = 0, fill: float = 1.0, device=None, dtype=None,
                     row_scale: np.ndarray | None = None, tile_batch: int | None = None,
-                    kernel: bool | None = None, verify: str = "sample") -> Coded:
+                    kernel: bool | None = None, verify: str = "sample",
+                    row_chunk: int | None = None) -> Coded:
     """Quantize an (N, K) weight matrix (row = output, column = input, as in a checkpoint).
 
     `rows_block` / `cols_block`: the Hadamard block of each side, 0 for identity, None for
@@ -148,8 +174,7 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
     bits = F.check_bits(bits)
     rb = release_block(n) if rows_block is None else int(rows_block)
     cb = release_block(k) if cols_block is None else int(cols_block)
-    rng = np.random.default_rng(seed)
-    su, sv = signs(k, rng), signs(n, rng)
+    su, sv = signs(k, "in", seed), signs(n, "out", seed)
     cuda = device is not None and str(device) != "cpu"
     if kernel is None:
         kernel = cuda
@@ -158,28 +183,64 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
         from . import fast as FA
         from . import cuda as C
         dev = torch.device(device)
-        wt = torch.from_numpy(w).to(dev)
+        unit = max(rb, F.TILE)
+        if row_chunk is None:                      # keep a pass's working set near 2e8 floats
+            row_chunk = unit * max(1, int(2e8 / (k * unit)))
+        row_chunk = max(unit, (int(row_chunk) // unit) * unit)
         sut, svt = torch.from_numpy(su).to(dev), torch.from_numpy(sv).to(dev)
-        rs = (torch.from_numpy(np.ascontiguousarray(row_scale, dtype=np.float32)).to(dev)
-              if row_scale is not None else _row_scale(wt, rb, torch, n).to(dev))
-        target = FA.rotate(wt / (svt * rs)[:, None] / sut[None, :], rb, cb)
-        block_rms = (target.reshape(n, k // F.TILE, F.TILE) ** 2).mean(dim=(0, 2)).sqrt()
-        scale = block_rms.to(torch.float16).clamp(min=float(np.finfo(np.float16).tiny))
+        if row_scale is not None:
+            rs = torch.from_numpy(np.ascontiguousarray(row_scale, dtype=np.float32)).to(dev)
+        elif rb:
+            rs = torch.ones(n, dtype=torch.float32, device=dev)
+        else:                                      # no row mixing: each row's rms, mean 1
+            rms = torch.empty(n, dtype=torch.float32, device=dev)
+            for a in range(0, n, row_chunk):
+                b = min(a + row_chunk, n)
+                rms[a:b] = (torch.from_numpy(w[a:b]).to(dev) ** 2).mean(dim=1).sqrt()
+            rs = rms / (rms.mean() if float(rms.mean()) > 0 else 1.0)
+            rs = torch.where(rs == 0, torch.ones_like(rs), rs)
+        post = svt * rs
+
+        def rotated(a: int, b: int):
+            """The rotated target for output rows [a, b).  The row Hadamard is block-diagonal and the
+            chunk is a whole number of blocks, so this equals the full matrix's rows [a, b)."""
+            x = torch.from_numpy(w[a:b]).to(dev) / post[a:b, None] / sut[None, :]
+            return FA.rotate(x, rb, cb)
+
+        sq = torch.zeros(k // F.TILE, dtype=torch.float64, device=dev)
+        for a in range(0, n, row_chunk):
+            b = min(a + row_chunk, n)
+            sq += (rotated(a, b).reshape(b - a, k // F.TILE, F.TILE).to(torch.float64) ** 2).sum(dim=(0, 2))
+        block_rms = (sq / (n * F.TILE)).sqrt().to(torch.float32)
         scale = (block_rms / (F.GRID_STD * float(fill))).to(torch.float16)
         scale = torch.where(scale == 0, torch.full_like(scale, float(np.finfo(np.float16).tiny)), scale)
-        grid_target = target / scale.to(torch.float32).repeat_interleave(F.TILE)[None, :]
-        clipped = float((grid_target.abs() > 126).to(torch.float32).mean())
-        tiles = FA.tiles_of_matrix(grid_target).cpu().numpy()
-        del target, grid_target
-        windows, values = (C.quantize_tiles(tiles, bits, device=device) if kernel else
-                           V.quantize_tiles(tiles, bits, device=device, **({} if dtype is None else {"dtype": dtype})))
-        words = FA.pack_windows(windows, bits, device=dev)
-        grid = FA.matrix_of_tiles(torch.from_numpy(values.astype(np.float32)).to(dev), k, n)
-        post = (svt * rs)
-        hat = FA.dequantize(grid, scale, sut, post, rb, cb)
-        rel = float((hat - wt).norm() / max(float(wt.norm()), 1e-30))
+        inv = 1.0 / scale.to(torch.float32).repeat_interleave(F.TILE)[None, :]
+
+        kt, nt = F.tile_order(k, n)
+        words = np.empty((nt, kt, 8 * bits), dtype=np.uint32)
+        clipped_n, err_sq, w_sq = 0, 0.0, 0.0
+        for a in range(0, n, row_chunk):
+            b = min(a + row_chunk, n)
+            grid_target = rotated(a, b) * inv
+            clipped_n += int((grid_target.abs() > 126).sum())
+            tiles = FA.tiles_of_matrix(grid_target).cpu().numpy()
+            del grid_target
+            windows, values = (C.quantize_tiles(tiles, bits, device=device) if kernel else
+                               V.quantize_tiles(tiles, bits, device=device,
+                                                **({} if dtype is None else {"dtype": dtype})))
+            del tiles
+            words[a // F.TILE:b // F.TILE] = FA.pack_windows(windows, bits, device=dev).reshape(
+                (b - a) // F.TILE, kt, 8 * bits)
+            grid = FA.matrix_of_tiles(torch.from_numpy(values.astype(np.float32)).to(dev), k, b - a)
+            hat = FA.dequantize(grid, scale, sut, post[a:b], rb, cb)
+            orig = torch.from_numpy(w[a:b]).to(dev)
+            err_sq += float(((hat - orig) ** 2).sum())
+            w_sq += float((orig ** 2).sum())
+            del grid, hat, orig
+        clipped = clipped_n / float(n) / k
+        rel = (err_sq / w_sq) ** 0.5 if w_sq > 0 else 0.0
         scale, su_out, rs_out = scale.cpu().numpy(), su, rs.cpu().numpy().astype(np.float32)
-        del wt, hat, grid
+        del post, sut, svt, rs
         torch.cuda.empty_cache()
     else:
         rs = (np.ascontiguousarray(row_scale, dtype=np.float32) if row_scale is not None
@@ -198,7 +259,7 @@ def quantize_matrix(w: np.ndarray, bits: int, rows_block: int | None = None, col
         for i in range(0, tiles.shape[0], batch):
             windows[i:i + batch], values[i:i + batch] = V.quantize_tiles(tiles[i:i + batch], bits,
                                                                          device=device, **kwargs)
-        words = F.pack(windows, bits)
+        words = F.pack(windows, bits).reshape(*F.tile_order(k, n)[::-1], 8 * bits)
         su_out, rs_out = su, rs
         rel = float("nan")
 

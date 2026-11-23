@@ -77,20 +77,24 @@ def dequantize(grid: torch.Tensor, block_scale: torch.Tensor, su: torch.Tensor, 
     return w * post[:, None]
 
 
-def pack_windows(windows: np.ndarray, bits: int, device=None) -> np.ndarray:
+def pack_windows(windows: np.ndarray, bits: int, device=None, chunk: int = 1 << 17) -> np.ndarray:
     """(T, 256) uint16 ring windows -> (T, 8*bits) uint32 tile words, on the GPU.
 
     Position p's own bits are the low `bits` of its window and land at stream positions
-    [p*bits, (p+1)*bits); stream bit q is bit 31 - q % 32 of word q / 32.
+    [p*bits, (p+1)*bits); stream bit q is bit 31 - q % 32 of word q / 32.  Chunked, because the bit
+    stream of a whole embedding matrix (5 million tiles) would be 20 GiB of int64.
     """
     bits = F.check_bits(bits)
-    w = torch.as_tensor(windows.astype(np.int32), device=device)
-    t, ring = w.shape
-    total = ring * bits
-    shift = torch.arange(bits - 1, -1, -1, device=w.device, dtype=torch.int32)
-    stream = ((w[:, :, None] >> shift[None, None, :]) & 1).reshape(t, total)        # MSB first
-    word = (torch.arange(total, device=w.device) // 32)
-    bit = 31 - (torch.arange(total, device=w.device) % 32)
-    out = torch.zeros((t, total // 32), dtype=torch.int64, device=w.device)
-    out.scatter_add_(1, word[None, :].expand(t, -1), stream.to(torch.int64) << bit[None, :])
-    return out.to(torch.int64).cpu().numpy().astype(np.uint32)
+    total = F.RING * bits
+    out = np.empty((windows.shape[0], total // 32), dtype=np.uint32)
+    shift = torch.arange(bits - 1, -1, -1, device=device, dtype=torch.int32)
+    word = (torch.arange(total, device=device) // 32)
+    bit = 31 - (torch.arange(total, device=device) % 32)
+    for start in range(0, windows.shape[0], chunk):
+        w = torch.as_tensor(windows[start:start + chunk].astype(np.int32), device=device)
+        t = w.shape[0]
+        stream = ((w[:, :, None] >> shift[None, None, :]) & 1).reshape(t, total)   # MSB first
+        acc = torch.zeros((t, total // 32), dtype=torch.int64, device=w.device)
+        acc.scatter_add_(1, word[None, :].expand(t, -1), stream.to(torch.int64) << bit[None, :])
+        out[start:start + chunk] = acc.cpu().numpy().astype(np.uint32)
+    return out

@@ -85,3 +85,43 @@ quality.
 * `quantize_tiles_use_optimized` is false for sm_80, so an A100 runs the generic kernel — the one that costs
   `2 * (65536 >> k)` halves of shared memory and `L * (65536 >> k)` uint16 of global history per tile.
 * Nothing in the encoder needs the model architecture: a coded module is (W, bits, row/col transform blocks).
+
+## 6. What the reference's sign vectors and scale modulation are (measured on the published 3.0bpw file)
+
+**One sign stream per side, shared by every module.**  `sign(trellis_pre)` is identical for every coded
+module with the same K -- every layer, every kind -- and the 5120-entry vector is exactly the first 5120
+entries of the 17408-entry one.  `sign(trellis_post)` is a second stream of the same kind (agreement with
+the input stream is 0.49, i.e. independent).  A decoder cannot tell: each tensor carries its own `pre`.
+What it buys is at inference time -- `H diag(su) x` is then the same vector for every module that
+consumes that activation, so a runtime can rotate once per layer instead of once per module, which is
+probably also why the hidden dimension is rotated in blocks of 128 rather than the 1024 its size allows.
+`nariq.encode.signs` reproduces the structure (prefix-sharing, two streams) with its own seed.
+
+**The +-2.5% magnitude modulation of `pre` and `post` is not a scale refit.**  The format's "input signs
+and scales" makes a per-input-column rescale free, and it is separable: `W = diag(post) T_r^T W_hat T_c
+diag(pre)` means column j of W is `pre[j]` times column j of the rest, so the least-squares optimum is
+`pre[j] = <W[:,j], M[:,j]> / <M[:,j], M[:,j]>`.  On `blk.0.ffn_gate` that optimum has mean 0.9215 and std
+0.0552, while the file's own `|pre|` has mean 1.0024 and std 0.0069, and the two are uncorrelated
+(r = 0.04 on the magnitudes, though 0.998 on the signed values -- the signs dominate).  So the reference
+leaves that refit unused: its reconstruction is systematically ~8% long in the column-projection sense,
+consistent with the 0.953 global shrinkage measured in section 4.
+
+What the modulation *is* remains unexplained.  It is not the original or rotated column norms (r = 0.007),
+not shared between modules that see the same activations (r = 0.02), not shared across layers (r = 0.015),
+and it is stored at f16 granularity (multiples of 1/2048 near 1).  Its std, 0.0069, is close to
+1/sqrt(2N) = 0.0054 for N = 17408, which is what the sampling noise of a per-column norm after a Hadamard
+would look like, but no per-column norm we computed matches it.
+
+## 7. Baselines measured here
+
+| what | value |
+| --- | --- |
+| published 3.0bpw, wikitext-2 PPL (ctx 2048, 32 chunks, `llama-perplexity`) | **6.3523 +- 0.0835** |
+| published 3.0bpw file sha256 | `1eaad934...be8f4419`, matching `nariq/run.sh`'s pin |
+| its bitrates | TRL2..TRL5 per module, TRL6 for the first lm_head band; 16 banded lm_head bands |
+| `blk.0.ffn_gate` (TRL2) reconstruction error | 0.3673 relative Frobenius |
+| ours at the same shape, bits and transforms | 0.2617 |
+
+The fork's own `nariq/cuda-qualification.md` makes the same point this file's section 4 does, about its
+own KL numbers: "References come from `nariq/decode_reference.py`; this is a same-weight runtime check on
+a short sample, not a quality measurement."
