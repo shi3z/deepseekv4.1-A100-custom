@@ -669,6 +669,39 @@ class Engine:
         self._prefix_prompt_ids = list(prompt_ids)
         self._prefix_len = len(prompt_ids)
 
+    def _image_args(self, a: int, b: int):
+        """(images, token_types) for the ABSOLUTE prompt span [a, b), or (None, None) when it holds no image
+        token.  Same rule as _segment_forward inside _forward_prefill_segments: model.py merges at the absolute
+        prompt position, writing only the part of each image span that falls inside the window, so a replayed or
+        continued chunk embeds its images exactly as a cold prefill would -- and a chunk with no image token must
+        be handed None so CED stays on for it (model.py gates use_ced on `images is None`).
+
+        This exists because the prefix-reuse paths (_replay_prefix_tail, _forward_prefix_continuation) called
+        model.forward() WITHOUT images: a reused prefix whose replayed tail contained a new image would have
+        dropped that image silently, which is why the lookups used to demand an identical image signature.
+        """
+        images = getattr(self, "_cur_images", None)
+        if images is None:
+            return None, None
+        tt_all = getattr(self, "_cur_token_types", None)
+        if not (torch.is_tensor(tt_all) and tt_all.dim() == 2 and tt_all.shape[1] >= b):
+            return None, None
+        tt = tt_all[:, a:b]
+        if not bool((tt >= 0).any()):
+            return None, None
+        return images, tt
+
+    @staticmethod
+    def _img_sig_straddles(img_sig, pos: int) -> bool:
+        """True when an image span is cut by pos: half of it would be inside a reused prefix and half replayed,
+        and neither half can be merged on its own."""
+        return any(int(st) < pos < int(en) for st, en, _h in (img_sig or ()))
+
+    @staticmethod
+    def _img_sig_below(img_sig, pos: int) -> tuple:
+        """The images that end at or before pos, i.e. the ones a prefix of that length must already hold."""
+        return tuple(im for im in (img_sig or ()) if int(im[1]) <= pos)
+
     def _forward_prefill_segments(self, token_ids, start_pos: int):
         """model.forward over token_ids from start_pos in segments of DSV41_PREFILL_SEGMENT_TOKENS (default 8192;
         0 = one call), running self._prefill_interleave() between segments when set (the batch worker installs it
@@ -1751,6 +1784,8 @@ class Engine:
                     if set_mode is not None:
                         set_mode(True)
 
+                    _imgs, _tt = self._image_args(pos, end_pos)
+
                     try:
                         logits = model.forward(
                             torch.tensor(
@@ -1758,6 +1793,8 @@ class Engine:
                                 dtype=torch.long,
                             ),
                             pos,
+                            images=_imgs,
+                            token_types=_tt,
                         )
                     finally:
                         if set_mode is not None:
@@ -1943,6 +1980,8 @@ class Engine:
             if set_mode is not None:
                 set_mode(True)
 
+            _imgs, _tt = self._image_args(pos, pos + 1)
+
             try:
                 logits = model.forward(
                     torch.tensor(
@@ -1950,6 +1989,8 @@ class Engine:
                         dtype=torch.long,
                     ),
                     pos,
+                    images=_imgs,
+                    token_types=_tt,
                 )
             finally:
                 if set_mode is not None:
@@ -2943,21 +2984,30 @@ class Engine:
 
         This allows unrelated Claude/LiteLLM request families to coexist
         instead of constantly replacing one global last-request cache.
-        img_sig: an entry qualifies only with the identical image signature and a base past the last image.
+        img_sig: an entry qualifies when it holds exactly the images that fit inside its own base and no image
+        is cut by that base; every later image of this request is merged by the replayed tail.
         """
         entries = self._prefix_cache_entries()
 
         best = None
         best_base = 0
-        min_base = self._images_min_base(img_sig)
 
         for ent in entries:
             base_ids = ent["base_ids"]
             n = len(base_ids)
 
-            if n <= best_base or n < min_base:
+            if n <= best_base:
                 continue
-            if tuple(ent.get("img_sig", ())) != tuple(img_sig):
+            # 2026-11-21: this demanded tuple(ent["img_sig"]) == tuple(img_sig) and n >= end of the request's
+            # LAST image.  Both rules disqualified every entry of a session the moment it attached one more
+            # screenshot, so a 122K Claude Code session with images took policy=full_prefill on EVERY turn --
+            # "MISS new=120,112 best_lcp=119,381" with its own base=119,125 sitting in the cache, 230 s of GPU
+            # per turn, and the decode slots starved to 1.5-4 tok/s behind it.  What actually has to hold is
+            # that the snapshot already merged the images inside its base and none straddles the boundary;
+            # _image_args now hands the replayed tail its images, which is what makes that safe.
+            if tuple(ent.get("img_sig", ())) != self._img_sig_below(img_sig, n):
+                continue
+            if self._img_sig_straddles(img_sig, n):
                 continue
 
             if len(prompt_ids) < n:
@@ -3171,11 +3221,12 @@ class Engine:
     def _find_best_gpu_slot(self, prompt_ids: list[int], img_sig=()) -> tuple[int, int]:
         """Find the GPU sequence slot with the longest common prefix against prompt_ids.
         Returns (best_slot, best_lcp_length). If no slot matches, returns (-1, 0).
-        img_sig: the request's image signature; a slot qualifies only with the identical signature and a common
-        prefix covering every image."""
+        img_sig: the request's image signature; a slot qualifies when the images inside the common prefix are
+        the same ones the slot baked in and none straddles the prefix boundary (see _find_prefix_cache_entry's
+        note of 2026-11-21: identical-signature-only made an image session re-prefill its whole context)."""
         best_slot = -1
         best_lcp = 0
-        min_base = self._images_min_base(img_sig)
+        req_sig = tuple(img_sig)
         with getattr(self, "_slot_tokens_lock", threading.Lock()):
             items = list(self._slot_tokens.items())
             sigs = dict(getattr(self, "_slot_img_sig", {}))
@@ -3183,10 +3234,14 @@ class Engine:
         for slot_id, tokens in items:
             if not tokens:
                 continue
-            if tuple(sigs.get(slot_id, ())) != tuple(img_sig):
+            slot_sig = tuple(sigs.get(slot_id, ()))
+            # cheap pre-filter before the O(len) prefix scan: one signature must extend the other
+            if slot_sig[:len(req_sig)] != req_sig[:len(slot_sig)]:
                 continue
             lcp = self._prompt_lcp(tokens, prompt_ids)
-            if lcp < min_base:
+            if self._img_sig_below(slot_sig, lcp) != self._img_sig_below(req_sig, lcp):
+                continue
+            if self._img_sig_straddles(req_sig, lcp):
                 continue
             # Prefer slot 0 on tie because slot 0 is already the prefill scratchpad
             if lcp > best_lcp or (lcp == best_lcp and slot_id == 0 and best_slot != 0):
@@ -3335,7 +3390,8 @@ class Engine:
                 end_pos = min(total, pos + chunk_size)
                 chunk_ids = prompt_ids[pos:end_pos]
                 input_tensor = torch.tensor([chunk_ids], dtype=torch.long)
-                logits = model.forward(input_tensor, pos)
+                _imgs, _tt = self._image_args(pos, end_pos)
+                logits = model.forward(input_tensor, pos, images=_imgs, token_types=_tt)
                 if use_mtp_tail and hasattr(model, "main_hidden") and model.main_hidden is not None:
                     self._write_prefix_draft_hidden(model.main_hidden, end_pos)
                 n = end_pos - pos
@@ -3720,8 +3776,8 @@ class Engine:
         gpu_reuse_pos = None
         if decision.policy == "reuse_gpu_slot" and use_gpu_cache and best_gpu_slot >= 0 and best_gpu_lcp >= min_gpu_prefix:
             gpu_reuse_pos = self._gpu_slot_reuse_pos(best_gpu_slot, best_gpu_lcp, total)
-            if gpu_reuse_pos is not None and gpu_reuse_pos < _min_base:
-                gpu_reuse_pos = None    # the continuation would have to embed an image: not supported
+            if gpu_reuse_pos is not None and self._img_sig_straddles(self._cur_img_sig, gpu_reuse_pos):
+                gpu_reuse_pos = None    # an image cut by the boundary: neither half can be merged on its own
             if gpu_reuse_pos is None:
                 print(
                     f"[gpu-slot-cache] SKIP best_slot={best_gpu_slot} lcp={best_gpu_lcp:,}: "

@@ -87,6 +87,14 @@ export DSV41_EXACT_CACHE_GROW=1
 # long one -- the role the 512K slot used to play, at a fraction of the cost.
 # Both DSV41_MAX_SEQS and --max-seqs below are overridden when DSV41_SLOT_CAPS is set: engine.py takes
 # max_seqs from the layout (n_units).  They are left as they are so the diff stays the layout alone.
+# 2026-11-21, MEASURED AND REVERTED, so nobody spends a restart on it again: "128k,64k,128k" (n_seqs 4,
+# 2 decode slots) against this layout (n_seqs 7, 5 decode slots).  results/spec_and_slot_layout.md has decode
+# roughly LINEAR in the flat cache rows a layout reserves (20 rows 10-11 tok/s, 4 rows 58.9), and the raw rate
+# did behave: the server reported 53.9-55.6 tok/s against 26-30 here.  END TO END IT CHANGED NOTHING -- a
+# 200-token request took 46.7 tok/s against 46.8 before -- and with 2 decode slots instead of 5 a second
+# request sent at the same time fell to 1.6 tok/s (56.9 s for 93 tokens).  The decode kernel was never the
+# limit at this scale; queueing and full prefills are.  Spend the effort on not prefilling (the host cache
+# budget and the image-signature fix below), not on fewer rows.
 export DSV41_MAX_SEQS=7
 export DSV41_SLOT_CAPS="128k,64k,64k,64k,64k,128k"
 # consumer-local compressed-cache placement (2026-10-28): each owner's KV/index cache only on the GPUs that read it
@@ -94,8 +102,13 @@ export DSV41_SLOT_CAPS="128k,64k,64k,64k,64k,128k"
 export DSV41_CACHE_PLACEMENT=local
 # long prefills run in segments; between segments the active slots decode (time budget) and one small waiting
 # request may be admitted (slot 0 saved/restored around it) -- engine._interleave_step
+# 2026-11-21: 1500 -> 4000 ms.  A 117,892-token prefill segments every 8,192 tokens and each segment took
+# 13-21 s, so the active slots were decoding 1.5 s out of ~17 (a 9 % duty cycle): a 454-token answer on a 64K
+# slot ran its first 320 tokens at ~12 tok/s and its last 134 at 1.52 tok/s (134 tok / 88 s), reported as
+# "finished slot=2 tokens=454 in 114.86s (4.0 tok/s)".  4,000 ms puts the duty cycle near 20 %, which costs
+# the long prefill about a quarter of its throughput and is the explicit trade in _interleave_step's comment.
 export DSV41_PREFILL_SEGMENT_TOKENS=8192
-export DSV41_INTERLEAVE_DECODE_MS=1500
+export DSV41_INTERLEAVE_DECODE_MS=4000
 export DSV41_INTERLEAVE_ADMIT=1
 export DSV41_INTERLEAVE_MAX_NEW_TOKENS=16384
 
@@ -134,10 +147,20 @@ export DSV41_PREFIX_CACHE_DIR=/dev/shm/dsv41-prefix-cache
 # used 10 of the 32 GB budget and the entry count bound first: the 409K session stored a fresh ~1.26 GiB base
 # every turn and pushed every other session's base out (EVICT at base=158K..301K), leaving a 218K session with no
 # host entry at all.  The GB caps stay as they are, so this cannot grow past 32 GB per tier (host has 1.3 TB free).
+# 2026-11-21: 32 -> 128 GB per tier.  The entry bound from 2026-11-09 was right but the BYTE bound then became
+# the binding one: the log reported ram=31.98GiB against the 32 GB cap with 101 entries and 1,897 EVICTs, and the
+# PROTECT rule cannot help once every entry is long -- engine.py:3077 picks the victim from
+# `[e for e in entries if len(e["base_ids"]) < protect] or entries`, so with no short entry left it evicts 200 MiB
+# bases by LRU (EVICT base=65,700 size=206.1MiB).  A 118K session's anchor is ~370 MiB and ANCHOR_MAX=2, so its
+# own base was gone before its next turn: every turn took policy=full_prefill with
+# "MISS new=118,148 best_lcp=117,509" -- 99.5 % of the prompt already known, 639 tokens actually new, 117,892
+# recomputed in ~230 s, and the staircase of those MISSes (111,571 / 113,268 / ... / 118,148) shows it repeating
+# turn after turn.  At 128 GB the 256-entry bound is the binding one again (256 x ~300 MiB = 75 GiB).  Host has
+# 1.26 TB available and /dev/shm 850 GB free, and the two tiers together cannot exceed 256 GB.
 export DSV41_PREFIX_CACHE_ENTRIES=256
-export DSV41_PREFIX_CACHE_GB=32
+export DSV41_PREFIX_CACHE_GB=128
 export DSV41_PREFIX_TMPFS_ENTRIES=256
-export DSV41_PREFIX_TMPFS_GB=32
+export DSV41_PREFIX_TMPFS_GB=128
 export DSV41_PREFIX_MIN_STORE_TOKENS=4096
 export DSV41_PREFIX_PROTECT_TOKENS=65536
 export DSV41_PREFIX_BLOCK_REPLAY=1
