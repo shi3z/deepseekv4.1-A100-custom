@@ -5154,6 +5154,7 @@ class Engine:
         self._free_decode_slots = list(self.decode_slot_ids)
         self._batch_waiting: list[_BatchRequest] = []  # dequeued requests that found no slot of sufficient capacity yet
         self._active_slots: dict[int, _BatchRequest] = {}
+        self._batch_worker_error: BaseException | None = None
         self._batch_thread = threading.Thread(target=self._batch_worker_loop, daemon=True)
         self._batch_thread.start()
         print(
@@ -5785,6 +5786,59 @@ class Engine:
 
     @torch.inference_mode()
     def _batch_worker_loop(self):
+        """The one thread that prefills and decodes.  Everything it can raise is caught here, because this thread
+        dying is otherwise invisible: it is a daemon thread, its traceback goes to stderr (lost to ENOSPC on
+        2026-11-30 when / filled up), /health keeps answering "ok", and every request then blocks forever on
+        req.done_event / req.token_queue.  That outage ran 53 minutes with the GPUs at 0 % before anyone looked."""
+        try:
+            self._batch_worker_body()
+        except BaseException as exc:            # a dead worker must fail loudly, not silently
+            self._batch_worker_error = exc
+            try:
+                sys.stderr.write(
+                    "[batched-engine] FATAL: the batch worker thread is dying; this process can serve no further "
+                    "request and must be restarted.\n" + traceback.format_exc())
+                sys.stderr.flush()
+            except Exception:
+                pass
+            self._fail_all_batch_requests(exc)
+            raise
+
+    def _fail_all_batch_requests(self, exc: BaseException):
+        """Hand `exc` to every request the dead worker owned -- decoding, waiting for a slot, or still queued --
+        so their HTTP threads raise instead of waiting on an event nobody will set."""
+        err = exc if isinstance(exc, Exception) else RuntimeError(f"batch worker died: {exc!r}")
+        pending: list[_BatchRequest] = list(self._active_slots.values())
+        pending.extend(getattr(self, "_batch_waiting", []) or [])
+        while True:
+            try:
+                pending.append(self._batch_queue.get_nowait())
+            except queue.Empty:
+                break
+        for req in pending:
+            if req.error is None:
+                req.error = err
+            req.finish_reason = "error"
+            try:
+                req.token_queue.put(None)
+            except Exception:
+                pass
+            req.done_event.set()
+
+    def _check_batch_worker_alive(self, req: _BatchRequest | None = None):
+        """Raise if the batch worker is gone, so a request fails fast instead of waiting on a dead thread."""
+        exc = getattr(self, "_batch_worker_error", None)
+        thread = getattr(self, "_batch_thread", None)
+        if exc is None and thread is not None and not thread.is_alive():
+            exc = RuntimeError("the batch worker thread is not running")
+        if exc is None:
+            return
+        err = exc if isinstance(exc, Exception) else RuntimeError(f"batch worker died: {exc!r}")
+        if req is not None and req.error is None:
+            req.error = err
+        raise err
+
+    def _batch_worker_body(self):
         B = self.rt.B
         while not self._batch_stop_event.is_set():
             # 1. Prefill pending requests into available decode slots
@@ -5843,10 +5897,15 @@ class Engine:
             gen.manual_seed(p.seed)
 
         req = _BatchRequest(prompt_ids, p, max_new, gen, req_id=req_id, images=images, token_types=token_types, cache_key=cache_key)
+        self._check_batch_worker_alive()
         self._batch_queue.put(req)
         try:
             while True:
-                item = req.token_queue.get()
+                try:
+                    item = req.token_queue.get(timeout=5.0)
+                except queue.Empty:
+                    self._check_batch_worker_alive(req)
+                    continue
                 if item is None:
                     break
                 yield item
@@ -5873,8 +5932,10 @@ class Engine:
             gen.manual_seed(p.seed)
 
         req = _BatchRequest(prompt_ids, p, max_new, gen, req_id=req_id, images=images, token_types=token_types, cache_key=cache_key)
+        self._check_batch_worker_alive()
         self._batch_queue.put(req)
-        req.done_event.wait()
+        while not req.done_event.wait(timeout=5.0):
+            self._check_batch_worker_alive(req)
         if req.error:
             raise req.error
         self.last_decode_tok_s = getattr(req, "decode_tok_s", None)
