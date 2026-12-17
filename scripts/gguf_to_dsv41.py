@@ -14,10 +14,17 @@ low-rank part of (gguf - original), which removes most of the GGUF codec noise:
     W' = W + U_k U_k^T (W_gguf - W)
 Routed-expert w2 in layers whose GGUF experts are MXFP4 are lossless and used exactly.
 
+The token embedding gets the same treatment (rank 1); aligner.w2 and the image markers come from the
+GGUF's BF16 mmproj, which is lossless.
+
+One run produces a complete checkpoint: the per-layer model-edit-LL.safetensors, model-edit-extra,
+hard links to the original shards (same filesystem required), the other files of the original dir and a
+rewritten index.  --assemble-only redoes everything after the per-layer conversion.
+
 Usage: gguf_to_dsv41.py --gguf-dir D --orig-dir D --out-dir D [--gpus 4,5,6,7] [--layers 0-39]
 Run with an isolated interpreter; this script inserts the site-packages / gguf-py paths itself.
 """
-import argparse, glob, json, os, struct, sys, time, traceback
+import argparse, glob, json, os, shutil, struct, sys, time, traceback
 sys.path.insert(0, "/home/shi3z/.local/lib/python3.10/site-packages")
 sys.path.insert(0, "/mnt/ssdraid/git/deepseekv4.1")
 sys.path.insert(0, "/mnt/ssd/src/llama.cpp-b13263/gguf-py")
@@ -181,20 +188,98 @@ def worker(rank, gpu, layers, a):
         traceback.print_exc(); sys.exit(1)
 
 
+def link_original(orig_dir, out_dir):
+    """Everything of the original checkpoint but its index: shards hard-linked, the rest (encoding/ ...) copied."""
+    for name in os.listdir(orig_dir):
+        src, dst = os.path.join(orig_dir, name), os.path.join(out_dir, name)
+        if name == "model.safetensors.index.json" or os.path.exists(dst):
+            continue
+        if os.path.isdir(src):
+            shutil.copytree(src, dst)
+        elif name.endswith(".safetensors"):
+            os.link(src, dst)
+        else:
+            shutil.copy(src, dst)
+
+
+def convert_extra(a, out_dir, dev):
+    """Token embedding (residual rows: keep the original, add the top right-singular part of the difference),
+    plus the vision-side tensors the abliteration edited, taken from the mmproj."""
+    from dsv41.stio import Checkpoint
+    ck = Checkpoint(a.orig_dir)
+    gguf, G = open_gguf(a.gguf_dir)
+    T = {}
+    w = ck.get("embed.weight").float().to(dev)
+    D = gdq(gguf, G["token_embd.weight"]).reshape(w.shape).to(dev) - w
+    V = torch.linalg.svd(D, full_matrices=False)[2][:1].T
+    T["embed.weight"] = ("BF16", w.shape, u8((w + (D @ V) @ V.T).to(torch.bfloat16)))
+    del D, V, w
+    mm = glob.glob(os.path.join(a.gguf_dir, "mmproj-*-BF16.gguf"))
+    if len(mm) != 1:
+        sys.exit(f"expected exactly one BF16 mmproj in {a.gguf_dir}, found {mm}")
+    M = {t.name: t for t in gguf.GGUFReader(mm[0]).tensors}
+    for gn, hn in [("mm.2.weight", "aligner.w2.weight"), ("v.token_embd.img_start", "image_start"),
+                   ("v.token_embd.img_end", "image_end"), ("v.image_newline", "image_newline")]:
+        y = ck.get(hn).float()
+        x = gdq(gguf, M[gn]).reshape(y.shape)
+        if float((x - y).norm() / y.norm()) > 1e-4:
+            T[hn] = ("BF16", y.shape, u8(x.to(torch.bfloat16)))
+    write_safetensors(os.path.join(out_dir, "model-edit-extra.safetensors"), T)
+    return list(T)
+
+
+def assemble(a):
+    missing = [L for L in range(40) if not os.path.exists(os.path.join(a.out_dir, f".layer{L:02d}.json"))]
+    if missing:
+        print(f"not assembling: layers {missing} are not converted yet", flush=True)
+        return
+    link_original(a.orig_dir, a.out_dir)
+    with open(os.path.join(a.orig_dir, "model.safetensors.index.json")) as f:
+        idx = json.load(f)
+    patches = []
+    for L in range(40):
+        with open(os.path.join(a.out_dir, f".layer{L:02d}.json")) as f:
+            j = json.load(f)
+        patches.append((j["file"], j["names"]))
+    patches.append(("model-edit-extra.safetensors", convert_extra(a, a.out_dir, f"cuda:{a.gpu_list[0]}")))
+    for fn, names in patches:
+        for n in names:
+            if n not in idx["weight_map"]:
+                sys.exit(f"{n} is not in the original index")
+            idx["weight_map"][n] = fn
+    path = os.path.join(a.out_dir, "model.safetensors.index.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(idx, f)
+    os.replace(path + ".tmp", path)
+    print(f"checkpoint complete: {a.out_dir} ({sum(len(n) for _, n in patches)} tensors replaced)", flush=True)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--gguf-dir", required=True); p.add_argument("--orig-dir", required=True); p.add_argument("--out-dir", required=True)
     p.add_argument("--gpus", default="4,5,6,7"); p.add_argument("--layers", default="0-39")
+    p.add_argument("--assemble-only", action="store_true", help="skip the per-layer conversion")
     a = p.parse_args()
     a.gpu_list = [int(x) for x in a.gpus.split(",")]
     lo, _, hi = a.layers.partition("-")
     layers = list(range(int(lo), int(hi or lo) + 1))
     os.makedirs(a.out_dir, exist_ok=True)
+    if os.path.realpath(a.out_dir) == os.path.realpath(a.orig_dir):
+        sys.exit("--out-dir must not be the original checkpoint")
+    if a.assemble_only:
+        assemble(a)
+        return
+    for L in layers:   # a marker from an earlier run must not hide a worker that dies in this one
+        marker = os.path.join(a.out_dir, f".layer{L:02d}.json")
+        if os.path.exists(marker):
+            os.remove(marker)
     mp.set_start_method("spawn")
     ps = [mp.Process(target=worker, args=(i, g, layers, a)) for i, g in enumerate(a.gpu_list)]
     [x.start() for x in ps]; [x.join() for x in ps]
-    if any(x.exitcode for x in ps):
-        sys.exit("worker failed")
+    lost = [L for L in layers if not os.path.exists(os.path.join(a.out_dir, f".layer{L:02d}.json"))]
+    if lost or any(x.exitcode for x in ps):
+        sys.exit(f"worker failed (exit codes {[x.exitcode for x in ps]}), layers not converted: {lost}")
+    assemble(a)
 
 
 if __name__ == "__main__":
