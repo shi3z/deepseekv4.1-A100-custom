@@ -273,7 +273,7 @@ class Engine:
         elif ep:
             from .ep import EPRuntime
             self.rt = EPRuntime(self.model, use_graphs=use_graphs)
-            if self.max_seqs > 1 and self.rt.B > 1:
+            if self.max_seqs > 1 and self.rt.B > 1 and not self.mtp:
                 print(f"[engine-init] creating dedicated B=1 decode runtime for single-request speed...", flush=True)
                 self.rt_b1 = EPRuntime(self.model, use_graphs=use_graphs, max_batch=1)
             else:
@@ -291,6 +291,7 @@ class Engine:
                 self.rt_b1.capture()
                 print(f"[engine-init] dedicated B=1 CUDA graphs captured successfully", flush=True)
         self.ds = None
+        self.rt_k = None   # batched drafting with ONE active slot: 1 + mtp rows instead of every slot's
 
         if self.mtp:
             if offload_experts:
@@ -332,10 +333,16 @@ class Engine:
 
             # Tell eager prefill to retain the three target-layer
             # hidden states needed to seed DSpark.
-            self.model.collect_main_hidden = self.ds.targets
+            # Batched serving drafts from the verify rows' hidden states, so prefill collects nothing there.
+            self.model.collect_main_hidden = self.ds.targets if self.max_seqs <= 1 else ()
 
-            # DSpark itself always has a 5-token draft block.
-            self.ds.capture(1)
+            # DSpark itself always has a 5-token draft block.  Batched: one draft row per cache slot (slot id = row).
+            self.ds.capture(1 if self.max_seqs <= 1 else self.max_seqs)
+            if self.max_seqs > 1 and use_graphs and ep:
+                self.rt_k = EPRuntime(self.model, use_graphs=use_graphs, max_batch=1 + self.mtp)
+                self.rt_k.capture()
+                self.ds.capture_one()
+                print(f"[engine-init] single-slot drafting graphs captured ({1 + self.mtp} rows)", flush=True)
 
             print(
                 f"[mtp] enabled drafts={self.mtp} "
@@ -1521,7 +1528,7 @@ class Engine:
     def _write_prefix_draft_hidden(self, hidden, end_pos):
         """Commit actual hidden history before publishing a prefix anchor."""
         ds = getattr(self, "ds", None)
-        if ds is None:
+        if ds is None or self.max_seqs > 1:   # batched serving seeds the draft rings from its verify rows only
             return
         rows = hidden.reshape(-1, hidden.shape[-1])[-ds.win:]
         positions = torch.arange(end_pos - len(rows), end_pos, device=ds.device)
@@ -1632,6 +1639,7 @@ class Engine:
         use_mtp_tail = bool(
             getattr(self, "mtp", 0)
             and getattr(self, "ds", None) is not None
+            and self.max_seqs <= 1
         )
 
         replay_total = total - start_pos
@@ -3364,6 +3372,7 @@ class Engine:
         use_mtp_tail = bool(
             getattr(self, "mtp", 0)
             and getattr(self, "ds", None) is not None
+            and self.max_seqs <= 1
         )
 
         model = self.model
@@ -4205,7 +4214,7 @@ class Engine:
             flush=True,
         )
 
-        if getattr(self, "ds", None) is not None:
+        if getattr(self, "ds", None) is not None and self.max_seqs <= 1:
             self._write_prefix_draft_hidden(self.model.main_hidden, target_base)
 
         snap, snap_bytes = (
@@ -5522,6 +5531,9 @@ class Engine:
         # Adaptive decode dispatch:
         # If only 1 request is active and dedicated B=1 runtime is available,
         # execute on B=1 graph to achieve ~60+ tok/s (no MoE sorting/bucketing overhead).
+        if self.mtp and self.ds is not None:
+            self._mtp_decode_active(B, active_ids)
+            return
         if n_active == 1 and self.rt_b1 is not None:
             s_id = active_ids[0]
             req = self._active_slots[s_id]
@@ -5661,109 +5673,217 @@ class Engine:
             except Exception:
                 pass
         for idx, s_id in enumerate(active_ids):
+            if self._advance_slot(s_id, sampled_tokens[idx], now):
+                finished.append(s_id)
+
+        self._finish_decode_round(active_ids, finished, now)
+
+    def _sample_row(self, req, row_logits) -> int:
+        p = req.params
+        if req.out_tokens and (p.repetition_penalty != 1.0 or p.presence_penalty != 0.0 or p.frequency_penalty != 0.0
+                               or p.progressive_penalty > 0.0 or p.ban_cycles):
+            row_logits = apply_penalties(row_logits, req.out_tokens, repetition_penalty=p.repetition_penalty,
+                                         presence_penalty=p.presence_penalty, frequency_penalty=p.frequency_penalty,
+                                         window=p.penalty_window, progressive_penalty=p.progressive_penalty,
+                                         ban_cycles=p.ban_cycles)
+        if p.temperature <= 0:
+            return int(row_logits.argmax(dim=-1).item())
+        return sample_token(row_logits, p.temperature, p.top_p, req.gen)
+
+    def _mtp_decode_active(self, B: int, active_ids: list[int]):
+        """One batched speculative step: every active slot verifies [next token, K drafts] in K+1 rows of the batched
+        graph, commits the accepted prefix, then all slots are drafted again in one DSpark graph.  Drafts are only
+        proposals -- row i is sampled exactly as a plain decode step would sample it, and the next row's output is used
+        only if that sample equals the draft it was fed -- so a stale or random draft costs speed, never correctness."""
+        K1 = 1 + self.mtp
+        toks, poss, seqs, pmaxs, used = [], [], [], [], {}
+        for s_id in active_ids:
             req = self._active_slots[s_id]
-            t = sampled_tokens[idx]
-            req.pos += 1
-
-            is_eos = (t == self.eos)
-            if not is_eos:
-                req.out_tokens.append(t)
-                with getattr(self, "_slot_tokens_lock", threading.Lock()):
-                    if s_id in self._slot_tokens:
-                        self._slot_tokens[s_id].append(t)
-                text = self.tok.decode(req.out_tokens[req.decoded_upto:], errors="replace")
-                if "\ufffd" not in text:
-                    if text:
-                        req.token_queue.put((t, text))
-                    req.decoded_upto = len(req.out_tokens)
-            is_max = (len(req.out_tokens) >= req.max_new)
-
-            # Fast stop condition check: inspect small trailing window to avoid O(N^2) decodes
-            is_stopped = False
-            if req.params.stop and not is_eos:
-                tail_text = self.tok.decode(req.out_tokens[-32:], errors="replace")
-                for s in req.params.stop:
-                    if s in tail_text:
-                        full_text = self.tok.decode(req.out_tokens, errors="replace")
-                        cut = full_text.find(s)
-                        if cut != -1:
-                            req.result_text = full_text[:cut]
-                            req.result_count = len(req.out_tokens)
-                            is_stopped = True
-                            break
-
-            # Degenerate repetition loop detection & auto-truncation
-            if not is_stopped and not is_eos and getattr(req.params, "loop_detect", False):
-                min_match = getattr(req.params, "min_loop_match", 48)
-                min_cycle = getattr(req.params, "min_loop_cycle", 1)
-                if len(req.out_tokens) >= min_match + min_cycle:
-                    loop_res = detect_loop(req.out_tokens, min_match=min_match, min_cycle=min_cycle)
-                    if loop_res is not None:
-                        cycle_len, trim_count, prev_pos = loop_res
-                        print(
-                            f"[batched-engine] REPETITION LOOP DETECTED on slot={s_id}: "
-                            f"cycle={cycle_len} tokens, trimming {trim_count} duplicate tokens (prev_pos={prev_pos}). Stopping.",
-                            flush=True,
-                        )
-                        if trim_count > 0:
-                            req.out_tokens = req.out_tokens[:-trim_count]
-                            with getattr(self, "_slot_tokens_lock", threading.Lock()):
-                                if s_id in self._slot_tokens:
-                                    self._slot_tokens[s_id] = self._slot_tokens[s_id][:-trim_count]
-                        req.result_text = self.tok.decode(req.out_tokens, errors="replace")
-                        req.result_count = len(req.out_tokens)
-                        is_stopped = True
-
-            if is_eos or is_max or is_stopped:
-                if not is_stopped:
-                    req.result_text = self.tok.decode(req.out_tokens, errors="replace")
-                    req.result_count = len(req.out_tokens)
-                if req.decoded_upto < len(req.out_tokens):
-                    rem_text = self.tok.decode(req.out_tokens[req.decoded_upto:], errors="replace")
-                    if rem_text:
-                        req.token_queue.put((0, rem_text))
-                    req.decoded_upto = len(req.out_tokens)
-                req.finish_reason = "length" if is_max else "stop"
+            drafts = getattr(req, "drafts", None) or [req.next_token] * self.mtp
+            k = max(1, min(K1, req.max_new - len(req.out_tokens)))   # never write past the request's last position
+            used[s_id] = (k, drafts, len(toks), req.pos)
+            row = [req.next_token] + list(drafts)
+            for i in range(K1):
+                j = i if i < k else 0
+                toks.append(row[j]); poss.append(req.pos + j); seqs.append(s_id); pmaxs.append(req.pos + k - 1)
+        rt = self.rt
+        if len(active_ids) == 1 and self.rt_k is not None:
+            rt, B = self.rt_k, K1
+        for i in range(B - len(toks)):          # pad with duplicates of the first slot's rows (idempotent writes)
+            toks.append(toks[i % K1]); poss.append(poss[i % K1]); seqs.append(seqs[i % K1]); pmaxs.append(pmaxs[i % K1])
+        try:
+            logits = rt.step(toks, poss, seq=seqs, pmax=pmaxs)
+            last = self.ds.device
+            mh = torch.cat([rt.main_hid[l].to(last) for l in self.ds.targets], dim=-1)
+            self.ds.write_main_rows(mh, torch.tensor(seqs, device=last), torch.tensor(poss, device=last))
+            now = time.perf_counter()
+            finished, again, n_tok = [], {}, 0
+            for s_id in active_ids:
+                k, drafts, base, pos0 = used[s_id]
+                req = self._active_slots[s_id]
+                for i in range(k):
+                    try:
+                        t = self._sample_row(req, logits[base + i])
+                    except Exception as exc:
+                        print(f"[batched-engine] sampling fallback on slot={s_id}: {exc}", flush=True)
+                        t = int(logits[base + i].argmax(dim=-1).item())
+                    n_tok += 1
+                    if self._advance_slot(s_id, t, now):
+                        finished.append(s_id)
+                        break
+                    if i + 1 >= k or t != drafts[i]:
+                        again[s_id] = (base + i, pos0 + i, pos0 + k - 1)
+                        break
+            if again and rt is self.rt_k:
+                (s_id, (row_i, p_last, wmax)), = again.items()
+                req = self._active_slots[s_id]
+                req.drafts = self.ds.draft_one(s_id, req.next_token, p_last, mh[row_i], wmax)[0, :self.mtp].tolist()
+            elif again:
+                S = self.ds.g_out.shape[0]
+                d_tok = torch.zeros(S, dtype=torch.int64, device=last)
+                d_pos = torch.zeros(S, dtype=torch.int64, device=last)
+                d_max = torch.zeros(S, dtype=torch.int64, device=last)
+                d_mh = torch.zeros(S, mh.shape[1], dtype=mh.dtype, device=last)
+                for s_id, (row_i, p_last, wmax) in again.items():
+                    d_tok[s_id] = self._active_slots[s_id].next_token
+                    d_pos[s_id] = p_last
+                    d_max[s_id] = wmax
+                    d_mh[s_id] = mh[row_i]
+                out = self.ds.draft_rows(d_tok, d_pos, d_mh, d_max)[:, :self.mtp].tolist()
+                for s_id in again:
+                    self._active_slots[s_id].drafts = out[s_id]
+        except Exception as exc:
+            print(f"[batched-engine] mtp decode step error: {exc}", flush=True)
+            traceback.print_exc()
+            for s_id in list(active_ids):
+                req = self._active_slots.pop(s_id, None)
+                if req is None:
+                    continue
+                req.error = exc
                 req.token_queue.put(None)
                 req.done_event.set()
-                finished.append(s_id)
-                dt_gen = max(now - (req.first_token_time or req.start_time), 1e-4)
-                tok_s = round(req.result_count / dt_gen, 1)
-                req.decode_tok_s = tok_s
-                self.last_decode_tok_s = tok_s
+                self._free_decode_slots.append(s_id)
+                with self._slot_tokens_lock:
+                    self._slot_tokens.pop(s_id, None)
                 with self._slot_lock:
                     st = self.slot_states.get(s_id, {})
-                    st["status"] = "completed"
-                    st["generated_tokens"] = req.result_count
-                    st["tok_s"] = tok_s
-                    st["elapsed_s"] = round(now - req.start_time, 2)
-                    st["recent_text"] = req.result_text[-1500:] if len(req.result_text) > 1500 else req.result_text
-                    st["completed_at"] = now
+                    st["status"] = "idle"
                     self.slot_states[s_id] = st
-                print(
-                    f"[batched-engine] finished slot={s_id} tokens={req.result_count} "
-                    f"in {dt_gen:.2f}s ({tok_s} tok/s) "
-                    f"reason={'eos' if is_eos else ('max' if is_max else 'stop')}",
-                    flush=True,
-                )
-            else:
-                req.next_token = t
-                piece = self.tok.decode([t], errors="replace")
-                req.live_text += piece
-                if len(req.live_text) > 2000:
-                    req.live_text = req.live_text[-1500:]
-                n_tok = len(req.out_tokens)
-                dt_gen = max(now - (req.first_token_time or req.start_time), 1e-4)
-                tok_s = round(n_tok / dt_gen, 1)
-                with self._slot_lock:
-                    st = self.slot_states.get(s_id, {})
-                    st["status"] = "generating"
-                    st["generated_tokens"] = n_tok
-                    st["tok_s"] = tok_s
-                    st["elapsed_s"] = round(now - req.start_time, 2)
-                    st["recent_text"] = req.live_text
-                    self.slot_states[s_id] = st
+            return
+        if self.stats_tracker is not None:
+            try:
+                self.stats_tracker.record_decode_tokens(n_tok)
+            except Exception:
+                pass
+        self._finish_decode_round(active_ids, finished, now)
 
+    def _advance_slot(self, s_id: int, t: int, now: float) -> bool:
+        """Commit token `t` to the request in slot `s_id`.  True when that finished the request."""
+        req = self._active_slots[s_id]
+        done = False
+        req.pos += 1
+
+        is_eos = (t == self.eos)
+        if not is_eos:
+            req.out_tokens.append(t)
+            with getattr(self, "_slot_tokens_lock", threading.Lock()):
+                if s_id in self._slot_tokens:
+                    self._slot_tokens[s_id].append(t)
+            text = self.tok.decode(req.out_tokens[req.decoded_upto:], errors="replace")
+            if "\ufffd" not in text:
+                if text:
+                    req.token_queue.put((t, text))
+                req.decoded_upto = len(req.out_tokens)
+        is_max = (len(req.out_tokens) >= req.max_new)
+
+        # Fast stop condition check: inspect small trailing window to avoid O(N^2) decodes
+        is_stopped = False
+        if req.params.stop and not is_eos:
+            tail_text = self.tok.decode(req.out_tokens[-32:], errors="replace")
+            for s in req.params.stop:
+                if s in tail_text:
+                    full_text = self.tok.decode(req.out_tokens, errors="replace")
+                    cut = full_text.find(s)
+                    if cut != -1:
+                        req.result_text = full_text[:cut]
+                        req.result_count = len(req.out_tokens)
+                        is_stopped = True
+                        break
+
+        # Degenerate repetition loop detection & auto-truncation
+        if not is_stopped and not is_eos and getattr(req.params, "loop_detect", False):
+            min_match = getattr(req.params, "min_loop_match", 48)
+            min_cycle = getattr(req.params, "min_loop_cycle", 1)
+            if len(req.out_tokens) >= min_match + min_cycle:
+                loop_res = detect_loop(req.out_tokens, min_match=min_match, min_cycle=min_cycle)
+                if loop_res is not None:
+                    cycle_len, trim_count, prev_pos = loop_res
+                    print(
+                        f"[batched-engine] REPETITION LOOP DETECTED on slot={s_id}: "
+                        f"cycle={cycle_len} tokens, trimming {trim_count} duplicate tokens (prev_pos={prev_pos}). Stopping.",
+                        flush=True,
+                    )
+                    if trim_count > 0:
+                        req.out_tokens = req.out_tokens[:-trim_count]
+                        with getattr(self, "_slot_tokens_lock", threading.Lock()):
+                            if s_id in self._slot_tokens:
+                                self._slot_tokens[s_id] = self._slot_tokens[s_id][:-trim_count]
+                    req.result_text = self.tok.decode(req.out_tokens, errors="replace")
+                    req.result_count = len(req.out_tokens)
+                    is_stopped = True
+
+        if is_eos or is_max or is_stopped:
+            if not is_stopped:
+                req.result_text = self.tok.decode(req.out_tokens, errors="replace")
+                req.result_count = len(req.out_tokens)
+            if req.decoded_upto < len(req.out_tokens):
+                rem_text = self.tok.decode(req.out_tokens[req.decoded_upto:], errors="replace")
+                if rem_text:
+                    req.token_queue.put((0, rem_text))
+                req.decoded_upto = len(req.out_tokens)
+            req.finish_reason = "length" if is_max else "stop"
+            req.token_queue.put(None)
+            req.done_event.set()
+            done = True
+            dt_gen = max(now - (req.first_token_time or req.start_time), 1e-4)
+            tok_s = round(req.result_count / dt_gen, 1)
+            req.decode_tok_s = tok_s
+            self.last_decode_tok_s = tok_s
+            with self._slot_lock:
+                st = self.slot_states.get(s_id, {})
+                st["status"] = "completed"
+                st["generated_tokens"] = req.result_count
+                st["tok_s"] = tok_s
+                st["elapsed_s"] = round(now - req.start_time, 2)
+                st["recent_text"] = req.result_text[-1500:] if len(req.result_text) > 1500 else req.result_text
+                st["completed_at"] = now
+                self.slot_states[s_id] = st
+            print(
+                f"[batched-engine] finished slot={s_id} tokens={req.result_count} "
+                f"in {dt_gen:.2f}s ({tok_s} tok/s) "
+                f"reason={'eos' if is_eos else ('max' if is_max else 'stop')}",
+                flush=True,
+            )
+        else:
+            req.next_token = t
+            piece = self.tok.decode([t], errors="replace")
+            req.live_text += piece
+            if len(req.live_text) > 2000:
+                req.live_text = req.live_text[-1500:]
+            n_tok = len(req.out_tokens)
+            dt_gen = max(now - (req.first_token_time or req.start_time), 1e-4)
+            tok_s = round(n_tok / dt_gen, 1)
+            with self._slot_lock:
+                st = self.slot_states.get(s_id, {})
+                st["status"] = "generating"
+                st["generated_tokens"] = n_tok
+                st["tok_s"] = tok_s
+                st["elapsed_s"] = round(now - req.start_time, 2)
+                st["recent_text"] = req.live_text
+                self.slot_states[s_id] = st
+        return done
+
+    def _finish_decode_round(self, active_ids: list[int], finished: list[int], now: float):
         # Periodic console decode log across active slots in batch (approx every 1s)
         if now - getattr(self, "_last_decode_log_time", 0.0) >= 1.0:
             self._last_decode_log_time = now

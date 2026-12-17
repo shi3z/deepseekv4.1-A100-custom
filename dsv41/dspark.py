@@ -216,6 +216,35 @@ class DSparkRows(DSpark):
         torch.cuda.synchronize(dev)
         self.graph = g
 
+    def capture_one(self):
+        """A second graph for a single active sequence (any cache row): 1 x block rows instead of S x block."""
+        dev = self.device
+        g = {"tokens": torch.zeros(1, dtype=torch.int64, device=dev), "pos": torch.zeros(1, dtype=torch.int64, device=dev),
+             "mh": torch.zeros(1, 3 * self.dim, dtype=torch.bfloat16, device=dev), "wmax": torch.zeros(1, dtype=torch.int64, device=dev),
+             "seq": torch.zeros(1, dtype=torch.int64, device=dev)}
+        out = torch.zeros(1, self.block, dtype=torch.int64, device=dev)
+        st = torch.cuda.Stream(dev)
+
+        def run():
+            out.copy_(self._draft_rows(g["tokens"], g["pos"], g["mh"], g["wmax"], g["seq"]))
+
+        with torch.cuda.device(dev), torch.cuda.stream(st):
+            run(); run()
+            torch.cuda.synchronize(dev)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=st, capture_error_mode="thread_local"):
+                run()
+        torch.cuda.synchronize(dev)
+        self.one_in, self.one_out, self.one_graph = g, out, graph
+
+    @torch.no_grad()
+    def draft_one(self, seq: int, token: int, pos_last: int, main_hidden: torch.Tensor, written_max: int):
+        g = self.one_in
+        g["seq"].fill_(seq); g["tokens"].fill_(token); g["pos"].fill_(pos_last); g["wmax"].fill_(written_max)
+        g["mh"].copy_(main_hidden.view(1, -1))
+        self.one_graph.replay()
+        return self.one_out
+
     @torch.no_grad()
     def draft_rows(self, tokens, pos_last, main_hidden, written_max):
         if getattr(self, "graph", None) is not None and tokens.shape[0] == self.g_out.shape[0]:
@@ -228,7 +257,8 @@ class DSparkRows(DSpark):
         return self._draft_rows(tokens, pos_last, main_hidden, written_max)
 
     @torch.no_grad()
-    def _draft_rows(self, tokens: torch.Tensor, pos_last: torch.Tensor, main_hidden: torch.Tensor, written_max: torch.Tensor):
+    def _draft_rows(self, tokens: torch.Tensor, pos_last: torch.Tensor, main_hidden: torch.Tensor, written_max: torch.Tensor,
+                    seqs: torch.Tensor | None = None):
         """tokens [S] (the token just accepted, at position pos_last+1... i.e. t_{p+1} with p = pos_last), pos_last [S]
         (position p whose forward produced the token; the main rings hold positions <= written_max [S], only <= p are visible),
         main_hidden [S, 3*dim] (target-layer inputs at position p). Returns drafts int64 [S, block] on the device."""
@@ -237,7 +267,7 @@ class DSparkRows(DSpark):
         R = S * B
         rt = self.rt
         j = torch.arange(B, device=dev)
-        seq_row = torch.arange(S, device=dev).repeat_interleave(B)
+        seq_row = (torch.arange(S, device=dev) if seqs is None else seqs).repeat_interleave(B)
         self.slot_row = j.repeat(S)
         pos_row = (pos_last.repeat_interleave(B) + 1 + self.slot_row)
         pmax_row = written_max.repeat_interleave(B)
