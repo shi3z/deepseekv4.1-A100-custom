@@ -45,9 +45,16 @@ if [ ! -d "$DEFAULT_CKPT" ]; then
 fi
 CKPT="${DSV41_CKPT:-$DEFAULT_CKPT}"
 
+# Refuse to start on a checkpoint with zero-filled tensors (a truncated or corrupt download keeps its file
+# size, so only the contents show it).  DSV41_SKIP_VERIFY=1 skips; scripts/verify_checkpoint.py has the hash check.
+if [ "${DSV41_SKIP_VERIFY:-0}" != "1" ]; then
+    /home/shi3z/.local/bin/python -I scripts/verify_checkpoint.py zeros "$CKPT" || { echo "checkpoint verification failed: $CKPT" >&2; exit 1; }
+fi
+
 # ARCHITECTURAL KEY FOR 4-GPU MTP:
 # In a 4-GPU setup (--devices 2,3,0,1), DSpark lives entirely on the last GPU (cuda:1).
-# We rebalance expert shards to 100,100,100,84 (giving cuda:1 only 84 experts instead of 96+),
+# We rebalance expert shards to 96,101,101,86 by default (cuda:1 keeps fewer experts than the rest; cuda:2 holds the
+# embeddings and prefill scratch, and with 100 experts it ran out of memory on an 808-token prefill),
 # freeing ~15.4 GiB of VRAM on cuda:1. This allows the 3 DSpark blocks (~13.3 GiB) and LM head
 # to fit comfortably alongside the backbone layers without OOM.
 exec /home/shi3z/.local/bin/python -u -m dsv41.serve \
