@@ -14,6 +14,9 @@ low-rank part of (gguf - original), which removes most of the GGUF codec noise:
     W' = W + U_k U_k^T (W_gguf - W)
 Routed-expert w2 in layers whose GGUF experts are MXFP4 are lossless and used exactly.
 
+--full skips that reconstruction: every quantized tensor, the Engram tables included, is dequantized from
+the GGUF and re-encoded (e4m3 / MXFP4 / BF16), a second lossy codec on top of the GGUF's.
+
 The token embedding gets the same treatment (rank 1); aligner.w2 and the image markers come from the
 GGUF's BF16 mmproj, which is lossless.
 
@@ -84,6 +87,138 @@ def fp4_quant_derived(x):
     e = torch.ceil(torch.log2(amax.clamp_min(1e-30) / 6.0)).clamp(-127, 127)
     sbyte = torch.where(amax > 0, e + 127, torch.full_like(e, 127)).to(torch.uint8)
     return fp4_quant(x, sbyte), sbyte
+
+
+def fp8_quant_derived(x):
+    """x [R,C] fp32 -> (e4m3 bytes, e8m0 bytes per 32x32 block)"""
+    g = x.reshape(x.shape[0] // 32, 32, x.shape[1] // 32, 32)
+    amax = g.abs().amax((1, 3))
+    e = torch.ceil(torch.log2(amax.clamp_min(1e-30) / 448.0)).clamp(-127, 127)
+    sbyte = torch.where(amax > 0, e + 127, torch.full_like(e, 127)).to(torch.uint8)
+    return fp8_requant_with_scale(x, sbyte), sbyte
+
+
+def check_close(name, new, orig):
+    """A wrong name or layout mapping shows up as an unrelated tensor; codec noise plus the edit does not."""
+    rel = float((new - orig).norm() / orig.norm().clamp_min(1e-30))
+    if not rel < 0.6:
+        raise RuntimeError(f"{name}: relative difference {rel:.3f} from the original -- wrong mapping or corrupt data")
+    return rel
+
+
+FULL_FP8 = [("attn_q_a", "attn.wq_a"), ("attn_q_b", "attn.wq_b"), ("attn_kv", "attn.wkv"), ("attn_output_a", "attn.wo_a"),
+            ("attn_output_b", "attn.wo_b"), ("ffn_gate_shexp", "ffn.shared_experts.w1"),
+            ("ffn_up_shexp", "ffn.shared_experts.w3"), ("ffn_down_shexp", "ffn.shared_experts.w2"),
+            ("indexer.attn_q_b", "attn.indexer.wq_b"), ("engram_kv", "engram.wkv")]
+FULL_BF16 = [("attn_compressor_kv", "attn.compressor.wkv"), ("attn_compressor_gate", "attn.compressor.wgate")]
+
+
+def convert_layer_full(L, ck, gguf, G, out_dir, dev, log):
+    """Every quantized tensor of the layer from the GGUF alone (the lossless ones equal the original already)."""
+    T, rels, t0 = {}, {}, time.time()
+    for gn, hn in FULL_FP8:
+        g = G.get(f"blk.{L}.{gn}.weight")
+        if g is None:
+            continue
+        name = f"layers.{L}.{hn}"
+        orig = fp8_dequant(ck.get(name + ".weight"), ck.get(name + ".scale")).to(dev)
+        x = gdq(gguf, g).reshape(orig.shape).to(dev)
+        rels[hn] = round(check_close(name, x, orig), 4)
+        q, sb = fp8_quant_derived(x)
+        T[name + ".weight"] = ("F8_E4M3", orig.shape, u8(q))
+        T[name + ".scale"] = ("F8_E8M0", sb.shape, u8(sb))
+    for gn, hn in FULL_BF16:
+        g = G.get(f"blk.{L}.{gn}.weight")
+        if g is None:
+            continue
+        name = f"layers.{L}.{hn}.weight"
+        orig = ck.get(name).float().to(dev)
+        x = gdq(gguf, g).reshape(orig.shape).to(dev)
+        rels[hn] = round(check_close(name, x, orig), 4)
+        T[name] = ("BF16", orig.shape, u8(x.to(torch.bfloat16)))
+    for gn, wn in [("ffn_gate_exps", "w1"), ("ffn_up_exps", "w3"), ("ffn_down_exps", "w2")]:
+        gt = G[f"blk.{L}.{gn}.weight"]
+        for e in range(384):
+            name = f"layers.{L}.ffn.experts.{e}.{wn}"
+            ws, ss = ck.get(name + ".weight"), ck.get(name + ".scale")
+            x = gdq(gguf, gt, e).reshape(ws.shape[0], -1).to(dev)
+            if not torch.isfinite(x).all():
+                raise RuntimeError(f"{name}: non-finite values in the GGUF")
+            if e % 96 == 0:
+                rels[f"{wn}.{e}"] = round(check_close(name, x, fp4_dequant(ws, ss).to(dev)), 4)
+            q, sb = fp4_quant_derived(x)
+            T[name + ".weight"] = ("I8", ws.shape, u8(q))
+            T[name + ".scale"] = ("F8_E8M0", ss.shape, u8(sb))
+    path = os.path.join(out_dir, f"model-edit-{L:02d}.safetensors")
+    write_safetensors(path, T)
+    st = {"secs": round(time.time() - t0), "max_rel": max(rels.values()), "tensors": len(T)}
+    log[L] = {"file": os.path.basename(path), "names": list(T.keys()), "rel": rels, **st}
+    return st
+
+
+ENGRAM_LAYERS = (1, 14)   # per_layer_token_embd holds their tables back to back
+_ENG = {}
+
+
+def _engram_chunk(job):
+    path, r0, r1, g0, woff, soff = job
+    gguf, G = _ENG["gguf"]
+    t = G["per_layer_token_embd.weight"]
+    x = torch.from_numpy(np.array(gguf.quants.dequantize(t.data[g0:g0 + r1 - r0], t.tensor_type), dtype=np.float32))
+    g = x.reshape(x.shape[0], -1, 32)
+    amax = g.abs().amax(-1)
+    e = torch.ceil(torch.log2(amax.clamp_min(1e-30) / 448.0)).clamp(-127, 127)
+    sb = torch.where(amax > 0, e + 127, torch.full_like(e, 127))
+    q = (x / torch.exp2(sb - 127).repeat_interleave(32, 1)).clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        for data, off in ((q.numpy(), woff + r0 * 256), (sb.to(torch.uint8).numpy(), soff + r0 * 8)):
+            view = memoryview(data).cast("B")
+            while view:
+                n = os.pwrite(fd, view, off)
+                view, off = view[n:], off + n
+    finally:
+        os.close(fd)
+    return r1 - r0
+
+
+def convert_engram(a, workers=24, chunk=1_000_000):
+    """The n-gram tables (~190 GiB of e4m3): preallocate each file, then fill it in row chunks."""
+    from dsv41.stio import Checkpoint
+    ck = Checkpoint(a.orig_dir)
+    _ENG["gguf"] = open_gguf(a.gguf_dir)
+    gguf, G = _ENG["gguf"]
+    rows = [ck.meta(f"layers.{L}.engram.embed.weight")[1][0] for L in ENGRAM_LAYERS]
+    if sum(rows) != G["per_layer_token_embd.weight"].data.shape[0]:
+        sys.exit("per_layer_token_embd does not match the Engram tables of the original")
+    base, patches = 0, []
+    for L, n in zip(ENGRAM_LAYERS, rows):
+        wn, sn = f"layers.{L}.engram.embed.weight", f"layers.{L}.engram.embed.scale"
+        t = G["per_layer_token_embd.weight"]
+        probe = torch.from_numpy(np.array(gguf.quants.dequantize(t.data[base:base + 1000], t.tensor_type), dtype=np.float32))
+        ref = ck.get(wn, rows=slice(0, 1000)).float() * torch.exp2(ck.get(sn, rows=slice(0, 1000)).float() - 127).repeat_interleave(32, 1)
+        check_close(wn, probe, ref)
+        hdr = {wn: {"dtype": "F8_E4M3", "shape": [n, 256], "data_offsets": [0, n * 256]},
+               sn: {"dtype": "F8_E8M0", "shape": [n, 8], "data_offsets": [n * 256, n * 264]}}
+        h = json.dumps(hdr, separators=(",", ":")).encode()
+        h += b" " * ((8 - len(h) % 8) % 8)
+        fn = f"model-engram-{L:02d}.safetensors"
+        path = os.path.join(a.out_dir, fn)
+        with open(path, "wb") as f:
+            f.write(struct.pack("<Q", len(h))); f.write(h)
+            f.truncate(8 + len(h) + n * 264)
+        start = 8 + len(h)
+        jobs = [(path, r, min(r + chunk, n), base + r, start, start + n * 256) for r in range(0, n, chunk)]
+        t0 = time.time()
+        with mp.get_context("fork").Pool(workers, initializer=torch.set_num_threads, initargs=(1,)) as pool:
+            done = sum(pool.imap_unordered(_engram_chunk, jobs))
+        if done != n:
+            sys.exit(f"engram layer {L}: wrote {done} of {n} rows")
+        print(f"engram layer {L}: {n} rows in {time.time() - t0:.0f}s", flush=True)
+        patches.append((fn, [wn, sn]))
+        base += n
+    with open(os.path.join(a.out_dir, ".engram.json"), "w") as f:
+        json.dump(patches, f)
 
 
 def lowrank_proj(D, k, side="left"):
@@ -181,9 +316,9 @@ def worker(rank, gpu, layers, a):
         gguf, G = open_gguf(a.gguf_dir)
         for L in layers[rank::len(a.gpu_list)]:
             lg = {}
-            st = convert_layer(L, ck, gguf, G, a.out_dir, dev, lg)
+            st = (convert_layer_full if a.full else convert_layer)(L, ck, gguf, G, a.out_dir, dev, lg)
             json.dump(lg[L], open(os.path.join(a.out_dir, f".layer{L:02d}.json"), "w"))
-            print(f"[gpu{gpu}] layer {L:2d} done {st['secs']}s exact={st['exact_mxfp4']} nan_fb={st['nan_fallback']} {st}", flush=True)
+            print(f"[gpu{gpu}] layer {L:2d} done {st}", flush=True)
     except Exception:
         traceback.print_exc(); sys.exit(1)
 
@@ -210,10 +345,18 @@ def convert_extra(a, out_dir, dev):
     gguf, G = open_gguf(a.gguf_dir)
     T = {}
     w = ck.get("embed.weight").float().to(dev)
-    D = gdq(gguf, G["token_embd.weight"]).reshape(w.shape).to(dev) - w
-    V = torch.linalg.svd(D, full_matrices=False)[2][:1].T
-    T["embed.weight"] = ("BF16", w.shape, u8((w + (D @ V) @ V.T).to(torch.bfloat16)))
-    del D, V, w
+    x = gdq(gguf, G["token_embd.weight"]).reshape(w.shape).to(dev)
+    if a.full:
+        check_close("embed.weight", x, w)
+        T["embed.weight"] = ("BF16", w.shape, u8(x.to(torch.bfloat16)))
+        h = ck.get("head.weight").float().to(dev)
+        y = gdq(gguf, G["output.weight"]).reshape(h.shape).to(dev)
+        check_close("head.weight", y, h)
+        T["head.weight"] = ("BF16", h.shape, u8(y.to(torch.bfloat16)))
+    else:
+        D = x - w
+        V = torch.linalg.svd(D, full_matrices=False)[2][:1].T
+        T["embed.weight"] = ("BF16", w.shape, u8((w + (D @ V) @ V.T).to(torch.bfloat16)))
     mm = glob.glob(os.path.join(a.gguf_dir, "mmproj-*-BF16.gguf"))
     if len(mm) != 1:
         sys.exit(f"expected exactly one BF16 mmproj in {a.gguf_dir}, found {mm}")
@@ -241,6 +384,9 @@ def assemble(a):
         with open(os.path.join(a.out_dir, f".layer{L:02d}.json")) as f:
             j = json.load(f)
         patches.append((j["file"], j["names"]))
+    if a.full:
+        with open(os.path.join(a.out_dir, ".engram.json")) as f:
+            patches += [tuple(p) for p in json.load(f)]
     patches.append(("model-edit-extra.safetensors", convert_extra(a, a.out_dir, f"cuda:{a.gpu_list[0]}")))
     for fn, names in patches:
         for n in names:
@@ -258,6 +404,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--gguf-dir", required=True); p.add_argument("--orig-dir", required=True); p.add_argument("--out-dir", required=True)
     p.add_argument("--gpus", default="4,5,6,7"); p.add_argument("--layers", default="0-39")
+    p.add_argument("--full", action="store_true",
+                   help="dequantize every quantized tensor from the GGUF instead of the low-rank reconstruction")
     p.add_argument("--assemble-only", action="store_true", help="skip the per-layer conversion")
     a = p.parse_args()
     a.gpu_list = [int(x) for x in a.gpus.split(",")]
@@ -279,6 +427,8 @@ def main():
     lost = [L for L in layers if not os.path.exists(os.path.join(a.out_dir, f".layer{L:02d}.json"))]
     if lost or any(x.exitcode for x in ps):
         sys.exit(f"worker failed (exit codes {[x.exitcode for x in ps]}), layers not converted: {lost}")
+    if a.full:
+        convert_engram(a)
     assemble(a)
 
 

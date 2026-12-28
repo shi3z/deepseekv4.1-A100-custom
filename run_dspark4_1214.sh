@@ -39,7 +39,7 @@ export DSV41_PENALTY_WINDOW=2048
 export DSV41_MTP_LONG_PROMPT_LIMIT=65536
 export DSV41_MTP_UNLOAD_ON_LONG=1
 
-DEFAULT_CKPT="/mnt/ssd/models/DeepSeek-V4.1-Flash-1214-Abliterated-GGUF"
+DEFAULT_CKPT="/mnt/ssd/models/DeepSeek-V4.1-Flash-1214-Abliterated-GGUF-full"   # scripts/gguf_to_dsv41.py --full
 if [ ! -d "$DEFAULT_CKPT" ]; then
     DEFAULT_CKPT="/mnt/ssd/models/DeepSeek-V4.1-Flash"
 fi
@@ -54,7 +54,7 @@ exec /home/shi3z/.local/bin/python -u -m dsv41.serve \
     --ckpt "$CKPT" \
     --devices 2,3,0,1 \
     --ep \
-    --ep-shards 100,100,100,84 \
+    --ep-shards ${DSV41_EP_SHARDS:-96,101,101,86} \
     --max-seq-len 131072 \
     --max-seqs 5 \
     --host 0.0.0.0 \
