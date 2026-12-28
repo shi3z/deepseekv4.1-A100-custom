@@ -5,7 +5,7 @@ Fixed: temperature 0, chat mode, same prompts, batch 1 and batch 4 (identical pr
 A repeat counts as 'clean' when the server log shows exactly the requests this script sent in that window
 (count of '[chat] START'); otherwise it is 'contended' and reported separately.  DSpark width (--mtp) is a
 server start-up flag, so the table records only what the caller passes in --mtp-label."""
-import argparse, json, statistics, time, urllib.request, concurrent.futures as cf
+import argparse, json, os, re, statistics, time, urllib.request, concurrent.futures as cf
 
 PROMPTS = {
     "code": "Write a complete Python implementation of an LRU cache with TTL support, type hints, docstrings and unit tests.",
@@ -30,6 +30,23 @@ def one(port, model, prompt, n):
             last = time.time(); first = first or last
     return toks, (last - first) if first else 0.0
 
+def wait_idle(log, quiet=15, limit=1800):
+    """True once the server log has not grown for `quiet` s (nobody is decoding); False after `limit` s."""
+    t_end = time.time() + limit; last = os.path.getsize(log); t_quiet = time.time()
+    while time.time() < t_end:
+        time.sleep(1); sz = os.path.getsize(log)
+        if sz != last:
+            last, t_quiet = sz, time.time()
+        elif time.time() - t_quiet >= quiet:
+            return True
+    return False
+
+def window(log, off):
+    """(START lines, distinct decode slots) in the log bytes after offset `off`."""
+    with open(log, "rb") as f:
+        f.seek(off); b = f.read()
+    return b.count(b"[chat] START"), len(set(re.findall(rb"\[decode\] slot (\d+):", b)))
+
 def starts(log):
     n = 0
     with open(log, "rb") as f:
@@ -43,18 +60,25 @@ def main():
     ap.add_argument("--log", required=True); ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--model", default="deepseek-v4.1-flash-abliterated"); ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--max-tokens", type=int, default=400); ap.add_argument("--mtp-label", default="mtp3")
-    ap.add_argument("--out", default="")
+    ap.add_argument("--out", default=""); ap.add_argument("--audit", default=""); ap.add_argument("--wait-idle", type=int, default=1800)
     a = ap.parse_args(); res = {}
     for batch in (1, 4):
         for name, p in PROMPTS.items():
             for r in range(a.repeats):
-                s0 = starts(a.log); t0 = time.time()
+                idle = wait_idle(a.log, limit=a.wait_idle)
+                off = os.path.getsize(a.log); t0 = time.time()
                 with cf.ThreadPoolExecutor(batch) as ex:
                     out = list(ex.map(lambda i: one(a.port, a.model, p + (f" Variant {i}." if batch > 1 else ""), a.max_tokens), range(batch)))
-                time.sleep(1.0)
-                clean = (starts(a.log) - s0) == batch
+                time.sleep(2.0)
+                n_start, n_slots = window(a.log, off)
+                clean = idle and n_start == batch and n_slots <= batch
                 tot = sum(t for t, _ in out); dt = max(d for _, d in out) or 1e-9
                 res.setdefault((batch, name, clean), []).append(tot / dt)   # aggregate tok/s over the slowest stream
+                rec = dict(t=time.strftime("%H:%M:%S"), batch=batch, prompt=name, rep=r, idle_before=idle, log_off=off,
+                           starts=n_start, slots=n_slots, tokens=tot, tok_s=round(tot / dt, 1), clean=clean)
+                print(json.dumps(rec), flush=True)
+                if a.audit:
+                    open(a.audit, "a").write(json.dumps(rec) + "\n")
     lines = [f"| batch | prompt | {a.mtp_label} clean: median tok/s (n) | contended: median tok/s (n) |", "|---|---|---|---|"]
     for batch in (1, 4):
         for name in PROMPTS:
