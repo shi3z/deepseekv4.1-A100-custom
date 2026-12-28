@@ -48,7 +48,7 @@ CKPT="${DSV41_CKPT:-$DEFAULT_CKPT}"
 # Refuse to start on a checkpoint with zero-filled tensors (a truncated or corrupt download keeps its file
 # size, so only the contents show it).  DSV41_SKIP_VERIFY=1 skips; scripts/verify_checkpoint.py has the hash check.
 if [ "${DSV41_SKIP_VERIFY:-0}" != "1" ]; then
-    /home/shi3z/.local/bin/python -I scripts/verify_checkpoint.py zeros "$CKPT" || { echo "checkpoint verification failed: $CKPT" >&2; exit 1; }
+    { /home/shi3z/.local/bin/python -I scripts/verify_checkpoint.py structure "$CKPT" && /home/shi3z/.local/bin/python -I scripts/verify_checkpoint.py zeros "$CKPT"; } || { echo "checkpoint verification failed: $CKPT" >&2; exit 1; }
 fi
 
 # ARCHITECTURAL KEY FOR 4-GPU MTP:
