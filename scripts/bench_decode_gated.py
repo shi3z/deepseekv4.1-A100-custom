@@ -93,7 +93,7 @@ def main():
                             samples.append((time.time(), m.get("engine_phase"), m.get("active_decode_slots", 0),
                                             m.get("gpus", {}).get("utilization_percent", {})))
                         time.sleep(0.25)
-                la0 = os.getloadavg()[0]
+                snap0 = metrics(a.port) or {}
                 gs = []; gstop = threading.Event()
                 def gpoll():
                     while not gstop.is_set():
@@ -103,6 +103,10 @@ def main():
                 with cf.ThreadPoolExecutor(batch) as ex:
                     out = list(ex.map(lambda i: one(a.port, a.model, p + (f" Variant {i}." if batch > 1 else ""), a.max_tokens, firsts), range(batch)))
                 stop.set(); th.join(); gstop.set(); gth.join()
+                snap1 = metrics(a.port) or {}
+                def sn(m): return dict(phase=m.get("engine_phase"), active=m.get("active_decode_slots"), total_requests=m.get("total_requests"),
+                                       active_clients=m.get("active_clients"), ram_pct=(m.get("system") or {}).get("ram_percent"), cpu_pct=(m.get("system") or {}).get("cpu_percent"))
+                foreign = (snap1.get("total_requests", 0) - snap0.get("total_requests", 0)) - batch
                 t_all = max(firsts) if len(firsts) == batch else 1e18
                 max_act = max([s[2] for s in samples] or [0])
                 foreign_prefill = sum(1 for s in samples if s[1] == "prefill" and s[0] > t_all)
@@ -118,7 +122,7 @@ def main():
                         except Exception: pass
                     return round(fn(v), 1) if v else default
                 thr = sorted({row[3] for row in gs if len(row) > 3})
-                rec = dict(ttft_s=round(max(o[3] for o in out), 2), steady_tok_s=round(sum(o[4] for o in out), 1),
+                rec = dict(snap_before=sn(snap0), snap_after=sn(snap1), wall_s=round(time.time() - t0, 2), foreign_requests=foreign, ttft_s=round(max(o[3] for o in out), 2), steady_tok_s=round(sum(o[4] for o in out), 1),
                            sm_clock_min=f(0, min), temp_max=f(1, max), power_max=f(2, max), throttle=thr, gpu_samples=len(gs),t0=round(t0, 1), clock=time.strftime("%H:%M:%S"), batch=batch, prompt=name, rep=r,
                            tokens=tot, tok_s=round(tot / dt, 1), max_active_slots=max_act, foreign_prefill_samples=foreign_prefill,
                            max_token_gap_s=round(gap, 2), gpu_util_max=gpu_max, loadavg=os.getloadavg(), cpu_run_threads=int(open('/proc/loadavg').read().split()[3].split('/')[0]), polls=len(samples), contended_by=why, clean=not why)
