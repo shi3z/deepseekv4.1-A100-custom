@@ -50,7 +50,7 @@ def one(port, model, prompt, n, firsts):
     b = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": n,
                     "temperature": 0, "stream": True, "stream_options": {"include_usage": True},
                     "chat_template_kwargs": {"thinking_mode": "chat"}}).encode()
-    first = last = None; toks = 0; gap = 0.0
+    first = last = None; toks = 0; gap = 0.0; gaps = []
     for l in urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", b,
                                     {"Content-Type": "application/json"}), timeout=900):
         if not l.startswith(b"data: ") or b"[DONE]" in l:
@@ -65,11 +65,13 @@ def one(port, model, prompt, n, firsts):
                 first = now; firsts.append(now)
             else:
                 gap = max(gap, now - last)
+                if now - last > 0.5:
+                    gaps.append((round(last - first, 2), round(now - last, 2)))     # (seconds after first token, gap length)
             last = now
     steady = 0.0
     if len(times) > 16 and toks:
         k = 8; steady = toks * (1 - k / len(times)) / (times[-1] - times[k])     # skip the first 8 chunks
-    return toks, (last - first) if first else 0.0, gap, (first - t_req) if first else 0.0, steady
+    return toks, (last - first) if first else 0.0, gap, (first - t_req) if first else 0.0, steady, gaps
 
 def main():
     ap = argparse.ArgumentParser()
@@ -122,7 +124,10 @@ def main():
                         except Exception: pass
                     return round(fn(v), 1) if v else default
                 thr = sorted({row[3] for row in gs if len(row) > 3})
-                rec = dict(snap_before=sn(snap0), snap_after=sn(snap1), wall_s=round(time.time() - t0, 2), foreign_requests=foreign, ttft_s=round(max(o[3] for o in out), 2), steady_tok_s=round(sum(o[4] for o in out), 1),
+                gap_events = [dict(at_s=g[0], gap_s=g[1], active_slots_then=[x[2] for x in samples if abs((x[0] - min(firsts)) - g[0]) <= 0.5][:3],
+                                   phase_then=sorted({x[1] for x in samples if abs((x[0] - min(firsts)) - g[0]) <= 0.5}))
+                              for o in out for g in o[5]] if firsts else []
+                rec = dict(gap_events=gap_events, snap_before=sn(snap0), snap_after=sn(snap1), wall_s=round(time.time() - t0, 2), foreign_requests=foreign, ttft_s=round(max(o[3] for o in out), 2), steady_tok_s=round(sum(o[4] for o in out), 1),
                            sm_clock_min=f(0, min), temp_max=f(1, max), power_max=f(2, max), throttle=thr, gpu_samples=len(gs),t0=round(t0, 1), clock=time.strftime("%H:%M:%S"), batch=batch, prompt=name, rep=r,
                            tokens=tot, tok_s=round(tot / dt, 1), max_active_slots=max_act, foreign_prefill_samples=foreign_prefill,
                            max_token_gap_s=round(gap, 2), gpu_util_max=gpu_max, loadavg=os.getloadavg(), cpu_run_threads=int(open('/proc/loadavg').read().split()[3].split('/')[0]), polls=len(samples), contended_by=why, clean=not why)
