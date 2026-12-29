@@ -604,7 +604,7 @@ class Handler(BaseHTTPRequestHandler):
         cache_key, include_usage = _client_opts(body)
         info: dict = {}   # filled by the engine with this request's prefill stats / finish reason (see Engine._request_info)
         print(
-          f"[chat] START req_id={rid} prompt_tokens={len(ids)} "
+          f"[chat] START t={time.time():.3f} req_id={rid} prompt_tokens={len(ids)} "
           f"cache_key={cache_key or '-'} "
           f"max_seq_len={eng.max_seq_len} "
           f"max_tokens={params.max_new_tokens} (effective) "
@@ -742,7 +742,7 @@ class Handler(BaseHTTPRequestHandler):
 
             dt_gen = time.perf_counter() - t_gen_0
             decode_tok_s = getattr(eng, "last_decode_tok_s", None) or (n / max(dt_gen, 1e-6))
-            print(f"[chat] END req_id={rid} tokens={n} time={dt_gen:.2f}s ({decode_tok_s:.1f} tok/s decode)", flush=True)
+            print(f"[chat] END t={time.time():.3f} req_id={rid} tokens={n} time={dt_gen:.2f}s ({decode_tok_s:.1f} tok/s decode)", flush=True)
             if STATS_TRACKER and n > 0:
                 STATS_TRACKER.record_throughput(decode_tok_s, "chat-stream")
                 STATS_TRACKER.record_cache_event(
@@ -765,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"error": {"message": str(e), "type": "server_error", "traceback": tb}}, t0=t0, is_stream=False, ka=ka)
         dt_gen = time.perf_counter() - t_gen_0
         decode_tok_s = getattr(eng, "last_decode_tok_s", None) or (n / max(dt_gen, 1e-6))
-        print(f"[chat] END req_id={rid} tokens={n} time={dt_gen:.2f}s ({decode_tok_s:.1f} tok/s decode)", flush=True)
+        print(f"[chat] END t={time.time():.3f} req_id={rid} tokens={n} time={dt_gen:.2f}s ({decode_tok_s:.1f} tok/s decode)", flush=True)
         if STATS_TRACKER and n > 0:
             STATS_TRACKER.record_throughput(decode_tok_s, "chat")
             STATS_TRACKER.record_cache_event(
