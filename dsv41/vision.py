@@ -108,17 +108,65 @@ def safe_resize(height: int, width: int, best_height: int, best_width: int, patc
     return n_llm_h, n_llm_w, best_height, best_width
 
 
+MAX_IMAGE_BYTES = int(os.environ.get("DSV41_MAX_IMAGE_BYTES", str(32 << 20)))
+
+
+def _public_host(host: str) -> bool:
+    """True when every address `host` resolves to is a public one (no loopback/private/link-local/reserved)."""
+    import ipaddress, socket
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            return False
+    return bool(infos)
+
+
+def _fetch_url(url: str) -> bytes:
+    """http(s) fetch with no redirect following, public addresses only, and a size cap.
+    DSV41_ALLOW_IMAGE_URLS=0 disables fetching; DSV41_ALLOW_INTERNAL_IMAGE_URLS=1 lifts the address check."""
+    import urllib.error
+    import urllib.request
+    from urllib.parse import urlparse
+    if os.environ.get("DSV41_ALLOW_IMAGE_URLS", "1") != "1":
+        raise ValueError("Fetching image URLs is disabled")
+    host = urlparse(url).hostname or ""
+    if os.environ.get("DSV41_ALLOW_INTERNAL_IMAGE_URLS", "0") != "1" and not _public_host(host):
+        raise ValueError("Image URL must resolve to a public address")
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None                                   # a redirect to an internal address would bypass the check
+
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(url, timeout=30) as response:
+            data = response.read(MAX_IMAGE_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        raise ValueError(f"Image URL returned HTTP {e.code} (redirects are not followed)")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("Image too large")
+    return data
+
+
 def load_image_bytes(record: dict) -> bytes:
-    """Load raw image bytes from base64, URL, local file path, or Anthropic source."""
+    """Load raw image bytes from base64 / data: URI, a public http(s) URL, or an Anthropic source.
+    Local paths and file: URLs are refused unless DSV41_ALLOW_IMAGE_PATHS=1 (a prompt must not read server files)."""
     data = record.get("data")
     if isinstance(data, bytes):
         return data
     if isinstance(data, str):
+        if len(data) > MAX_IMAGE_BYTES * 4 // 3 + 16:
+            raise ValueError("Image too large")
         return base64.b64decode(data)
 
     source = record.get("source")
     if isinstance(source, dict):
         if source.get("data") is not None:
+            if len(source["data"]) > MAX_IMAGE_BYTES * 4 // 3 + 16:
+                raise ValueError("Image too large")
             return base64.b64decode(source["data"])
         if source.get("url"):
             return load_image_bytes({"url": source["url"]})
@@ -129,13 +177,18 @@ def load_image_bytes(record: dict) -> bytes:
             header, _, payload = url.partition(",")
             if ";base64" not in header:
                 raise ValueError(f"Unsupported data URL encoding: {header}")
+            if len(payload) > MAX_IMAGE_BYTES * 4 // 3 + 16:
+                raise ValueError("Image too large")
             return base64.b64decode(payload)
         if url.startswith(("http://", "https://")):
-            with urlopen(url, timeout=30) as response:
-                return response.read()
-        if os.path.exists(url):
-            with open(url, "rb") as file:
-                return file.read()
+            return _fetch_url(url)
+        if os.environ.get("DSV41_ALLOW_IMAGE_PATHS", "0") == "1":
+            path = url[len("file://"):] if url.startswith("file://") else url
+            if os.path.exists(path):
+                with open(path, "rb") as file:
+                    return file.read(MAX_IMAGE_BYTES + 1)[:MAX_IMAGE_BYTES]
+        else:
+            raise ValueError("Local image paths are not allowed")
 
     raise ValueError(f"Cannot load image from record: {list(record.keys())}")
 

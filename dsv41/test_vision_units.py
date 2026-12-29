@@ -82,6 +82,7 @@ def test_merge_image_embeddings():
     tower.image_newline.data.fill_(2.0)
     tower.image_end.data.fill_(3.0)
 
+    os.environ["DSV41_ALLOW_IMAGE_PATHS"] = "1"          # local path on purpose; refused by default
     img_record = {"url": "/mnt/ssd/models/DeepSeek-V4.1-Flash/inference/examples/images/carrots.jpeg"}
     patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = load_image(img_record, v_cfg)
     from dsv41.vision import image_token_types, ImageInput
