@@ -84,7 +84,7 @@ def main():
     for batch in map(int, a.batches.split(",")):
         for name, p in [(k, PROMPTS[k]) for k in a.prompts.split(',')]:
             for r in range(a.repeats):
-                ok = wait_idle(a.port, a.quiet, a.wait_idle)
+                ok = True if a.wait_idle == 0 else wait_idle(a.port, a.quiet, a.wait_idle)     # --wait-idle 0: measure as-is and only record the load
                 if not ok:
                     print("never idle, giving up this repeat", flush=True); continue
                 firsts = []; samples = []; stop = threading.Event()

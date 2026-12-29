@@ -26,3 +26,13 @@
 - batch 4 の18回は、トークン間隔を含む旧基準だと全て contended になる(理由は全て token-gap のみ、最大スロット数は全て 4、他者 prefill は 0)。
   間隔の大半は自分の4本が順に prefill される自己要因と推定して除外したが、**これは実証していない**(prose の最大間隔は 13.6 s)。
   確定には、各ストリームの初トークン時刻と間隔の発生位置(先頭か途中か)を記録する必要がある。
+
+## token-gap と他者 prefill の対応 (decode_audit_contended_gaps.jsonl, 2026-12-29, 他クライアント稼働中・batch1 prose 12回)
+
+アイドルを待たず(`--wait-idle 0`)、各回の前後の /metrics、0.5 s 超のトークン間隔の発生位置、その時点の engine_phase と active_decode_slots を記録した。
+
+- 12回すべてで他者の要求が並行していた(foreign_requests 1〜5、最大スロット数 3)。速度は 4〜20 tok/s、TTFT は 0.6〜1.4 s(初回のみ 16.8 s)。
+- 0.5 s 超の間隔のうち、`phase_then` に `prefill` を含まないのは 1 件だけ(1.5 s 付近の 0.53 s)。他の間隔(3.5〜62 s)は全て `prefill` が同時刻に観測された。
+- 解釈: 他クライアントの長い prefill 中は、全スロットの decode が止まる(prefill が decode と交互に走らず、先頭で塞ぐ)。
+  clean 判定の低速モード(4〜5 tok/s)と、clean 内のばらつきも、同じ機構(短時間の他者 prefill がポーリング間に入る)で説明できる可能性が高い。ただし clean 内の分は未実証。
+- 示唆: 共有運用での体感速度は、decode 性能よりも他者の prefill による停止で決まる。prefill をチャンク単位で decode と交互に走らせる改善が効く可能性がある(未検証)。
