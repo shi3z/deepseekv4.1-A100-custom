@@ -177,14 +177,24 @@ def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
     return torch.tensor(types, dtype=torch.int64)
 
 
+def _tag_allowed(path: str) -> bool:
+    """Tags in message text are only images when they carry a data: URI, unless DSV41_ALLOW_IMAGE_PATHS=1.
+    Otherwise any text mentioning <image>x</image> (source code, docs) failed with a 400, and a prompt could make the
+    server read local files or fetch URLs.  Real images belong in OpenAI-style image_url content blocks."""
+    return path.strip().startswith("data:") or os.environ.get("DSV41_ALLOW_IMAGE_PATHS", "0") == "1"
+
+
 def parse_tagged_text(text: str) -> Union[str, List[Dict[str, Any]]]:
-    """Convert `<image>path_or_url</image>` occurrences into standard image blocks."""
-    matches = list(IMAGE_TAG_PATTERN.finditer(text))
-    remaining = IMAGE_TAG_PATTERN.sub("", text)
-    if "<image>" in remaining or "</image>" in remaining:
-        raise ValueError("Malformed <image>path</image> tag")
+    """Convert `<image>data-URI</image>` occurrences into standard image blocks (paths/URLs only with
+    DSV41_ALLOW_IMAGE_PATHS=1); any other `<image>` text stays literal text."""
+    matches = [m for m in IMAGE_TAG_PATTERN.finditer(text) if _tag_allowed(m.group(1))]
     if not matches:
         return text
+    remaining = text
+    for m in reversed(matches):
+        remaining = remaining[:m.start()] + remaining[m.end():]
+    if os.environ.get("DSV41_ALLOW_IMAGE_PATHS", "0") == "1" and ("<image>" in remaining or "</image>" in remaining):
+        raise ValueError("Malformed <image>path</image> tag")
 
     blocks: List[Dict[str, Any]] = []
     cursor = 0

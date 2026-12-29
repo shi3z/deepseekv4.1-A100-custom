@@ -16,6 +16,11 @@ from dsv41.vision import (
 from transformers import AutoTokenizer
 
 def test_tagged_text():
+    import os
+    plain = "see <image>/etc/passwd</image> in docs"
+    assert parse_tagged_text(plain) == plain          # paths/URLs in text stay literal by default
+    assert [b["type"] for b in parse_tagged_text("a <image>data:image/png;base64,AAAA</image> b")] == ["text", "image_url", "text"]
+    os.environ["DSV41_ALLOW_IMAGE_PATHS"] = "1"
     raw = "Here is an image: <image>/path/to/test.jpg</image> What is this?"
     blocks = parse_tagged_text(raw)
     assert isinstance(blocks, list)
